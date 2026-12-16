@@ -227,7 +227,16 @@ def state():
 
 
 def command(pair, action, target=None, minutes=None, *, before_start=None):
-    if owner(pair["access"]) != pair["device"]:
+    device = pair["device"]
+    try:
+        owned = owner(pair["access"])
+    except Expired:
+        if action != "stop":
+            raise
+        # Refresh only during the read-only preflight. Never replay a POST.
+        pair, _ = state()
+        owned = owner(pair["access"])
+    if owned != device or pair["device"] != device:
         raise Problem("The owner account changed. Sign in again.")
     payload = {"saunaId": pair["device"]}
     if action == "start":

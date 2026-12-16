@@ -48,6 +48,23 @@ def visible(records):
     return any(n in external for n in re.findall(r"\(interface (\d+)\)", records))
 
 
+def timing(action, root=ROOT):
+    try:
+        times = json.loads((root / f"last-{action}.json").read_text())
+        when = float(times["received"])
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when))
+        stages = [
+            f"{key} +{times[key] - when:.1f}s"
+            for key in ("accepted", "confirmed", "unconfirmed")
+            if key in times
+        ]
+        return f"Last Home {action} at {stamp}, " + (
+            ", ".join(stages) or "no result yet"
+        )
+    except (OSError, KeyError, ValueError, OverflowError, TypeError):
+        return None
+
+
 def main():
     try:
         health = json.loads((ROOT / "health.json").read_text())
@@ -65,6 +82,9 @@ def main():
             )
         else:
             print("Fresh reading unavailable.")
+        for action in ("start", "stop"):
+            if line := timing(action):
+                print(line)
         if not visible(resolve()):
             raise SystemExit(
                 "Sauna did not resolve on a LAN interface. Check Local Network permission and Bonjour."

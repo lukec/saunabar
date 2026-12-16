@@ -1,5 +1,6 @@
 """Offline tests. All contacts with macOS Keychain, SMS and the controller are mocked."""
 
+import fcntl
 import tempfile
 import unittest
 from datetime import datetime
@@ -281,6 +282,98 @@ class MonitorTest(unittest.TestCase):
             with self.assertRaisesRegex(cloud.Problem, "awaiting"):
                 sauna.control(self.db, "start", 85, 15)
             post.assert_called_once()
+
+    def test_stop_preempts_start_confirmation_and_late_start_cannot_overwrite_idle(self):
+        seen = []
+
+        def state():
+            seen.append(1)
+            if len(seen) == 1:
+                return {}, raw(T - 10, phase="idle")
+            if len(seen) == 2:
+                # The On request has reached the cloud and its first read is in flight.
+                # Verify a second process could dispatch Off without blocking.
+                with (cloud.ROOT / "control.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = sauna.control(self.db, "stop")
+                self.assertTrue(result["controller_confirmed"])
+                return {}, raw(T + 1)
+            return {}, raw(T + 2, phase="idle")
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(cloud, "ROOT", Path(home)),
+            patch.object(cloud, "session", return_value={}),
+            patch.object(cloud, "state", side_effect=state),
+            patch.object(cloud, "command") as post,
+            patch.object(sauna, "config", return_value={}),
+            patch.object(sauna, "publish") as publish,
+            patch("time.time", return_value=T),
+            patch("time.sleep"),
+        ):
+            with self.assertRaisesRegex(cloud.Problem, "Superseded"):
+                sauna.control(self.db, "start", 85, 60)
+            self.assertEqual([c.args[1] for c in post.call_args_list], ["start", "stop"])
+            self.assertEqual(publish.call_args.args[1]["phase"], "idle")
+            self.assertEqual(monitor.get(self.db, "state")["phase"], "idle")
+
+    def test_stop_checks_early_but_only_accepts_new_idle_after_a_temporary_error(self):
+        with self.db:
+            monitor.put(self.db, "state", {"reported": T})
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(cloud, "ROOT", Path(home)),
+            patch.object(cloud, "session", return_value={}),
+            patch.object(
+                cloud,
+                "state",
+                side_effect=[
+                    ({}, raw(T, phase="idle")),
+                    cloud.Problem("transient read error"),
+                    ({}, raw(T + 1)),
+                    ({}, raw(T + 2, phase="idle")),
+                ],
+            ) as read,
+            patch.object(cloud, "command") as post,
+            patch.object(sauna, "config", return_value={}),
+            patch.object(sauna, "publish"),
+            patch("time.time", return_value=T),
+            patch("time.sleep") as sleep,
+        ):
+            self.assertTrue(sauna.control(self.db, "stop")["controller_confirmed"])
+            self.assertEqual(read.call_count, 4)
+            self.assertLess(sum(c.args[0] for c in sleep.call_args_list), 5)
+            post.assert_called_once()
+
+    def test_uncertain_stop_prevents_an_immediate_start(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(cloud, "ROOT", Path(home)),
+            patch.object(cloud, "session", return_value={}),
+            patch.object(cloud, "state", return_value=({}, raw(T - 1, phase="idle"))),
+            patch.object(cloud, "command") as post,
+            patch("time.time", return_value=T),
+            patch("time.sleep"),
+        ):
+            with self.assertRaisesRegex(cloud.Problem, "awaiting"):
+                sauna.control(self.db, "stop")
+            with self.assertRaisesRegex(cloud.Problem, "stop is still unconfirmed"):
+                sauna.control(self.db, "start", 85, 60)
+            post.assert_called_once()
+
+    def test_stop_refreshes_preflight_only_and_never_replays_a_failed_post(self):
+        pair = {"access": "original", "device": 1}
+        renewed = {"access": "renewed", "device": 1}
+        with (
+            patch.object(cloud, "owner", side_effect=[cloud.Expired(), 1]) as owner,
+            patch.object(cloud, "state", return_value=(renewed, {})) as refresh,
+            patch.object(cloud, "request", side_effect=cloud.Expired()) as post,
+        ):
+            with self.assertRaises(cloud.Expired):
+                cloud.command(pair, "stop")
+            self.assertEqual(owner.call_count, 2)
+            refresh.assert_called_once()
+            post.assert_called_once_with("/sessions/stop", "renewed", body={"saunaId": 1})
 
     def test_command_waits_for_new_controller_report(self):
         with (

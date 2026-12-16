@@ -11,6 +11,24 @@ from homekit import check, control
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_timing_report_contains_only_operation_and_elapsed_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.assertIsNone(check.timing("stop", path))
+            (path / "last-stop.json").write_text(
+                json.dumps(
+                    {
+                        "received": 100,
+                        "accepted": 100.55,
+                        "confirmed": 110.4,
+                        "extra": "ignored",
+                    }
+                )
+            )
+            line = check.timing("stop", path)
+            self.assertIn("confirmed +10.4s", line)
+            self.assertNotIn("ignored", line)
+
     @patch.object(check.socket, "if_nameindex", return_value=[(1, "lo0"), (7, "en0")])
     def test_loopback_is_insufficient(self, _):
         self.assertFalse(check.visible(""))

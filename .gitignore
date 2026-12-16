@@ -16,6 +16,8 @@ pairings/
 identity.json
 setup.json
 health.json
+last-start.json
+last-stop.json
 allow-start
 request
 *.uri

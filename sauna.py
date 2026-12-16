@@ -98,10 +98,17 @@ def tick(db):
         return publish(db, s, reason)
 
 
-def control(db, action, target=None, minutes=None, *, before_start=None):
+def control(db, action, target=None, minutes=None, *, before_start=None, accepted=None):
     # The monitor and alerts do not call this. Apple Home rechecks start permission.
     with cloud.locked("control"):
+        last = monitor.get(db, "last_control", {})
         if action == "start":
+            if (
+                last.get("action") == "stop"
+                and not last.get("confirmed")
+                and time.time() - last["requested"] < 60
+            ):
+                raise cloud.Problem("A stop is still unconfirmed. Check the controller.")
             if before_start is not None:
                 before_start()
             pair, raw = cloud.state()
@@ -122,13 +129,17 @@ def control(db, action, target=None, minutes=None, *, before_start=None):
         elif action == "stop":
             # A stop remains available even if the temperature report is stale.
             pair = cloud.session()
-            try:
-                cloud.owner(pair["access"])
-            except cloud.Expired:
-                pair, _ = cloud.state()
         else:
             raise cloud.Problem("Unsupported command.")
         requested = time.time()
+        attempt = {
+            "id": last.get("id", 0) + 1,
+            "action": action,
+            "requested": requested,
+        }
+        baseline = monitor.get(db, "state", {}).get("reported", 0)
+        with db:
+            monitor.put(db, "last_control", attempt)
         try:
             if action == "start" and before_start is not None:
                 cloud.command(pair, action, target, minutes, before_start=before_start)
@@ -138,36 +149,62 @@ def control(db, action, target=None, minutes=None, *, before_start=None):
             raise cloud.Problem(
                 "Control not confirmed. Check Nootka before trying again."
             ) from None
-        for wait in (2, 3, 5, 5, 5, 5, 5):
-            time.sleep(wait)
-            try:
-                _, raw = cloud.state()
-                now = int(time.time())
-                s = monitor.normalize(raw, now)
-                if s["reported"] < int(requested) or not s["valid"]:
+
+    # Serialize dispatch only. An Off must not wait for the previous On's polling.
+    if accepted:
+        accepted()
+
+    def check_current():
+        if monitor.get(db, "last_control", {}).get("id") != attempt["id"]:
+            raise cloud.Problem("Superseded by a newer command. Check the controller.")
+
+    # Check quickly during Home's response window. Only repeat reads, never writes.
+    waits = (0.5, 0.8, 1, 1.4, 1.6, 3, 4, 5, 5, 5) if action == "stop" else (2, 3, 5, 5, 5, 5, 5)
+    for wait in waits:
+        time.sleep(wait)
+        check_current()
+        try:
+            _, raw = cloud.state()
+            now = int(time.time())
+            s = monitor.normalize(raw, now)
+        except (ValueError, TypeError, cloud.Problem):
+            continue
+        if s["reported"] < int(requested) or not s["valid"]:
+            continue
+        if action == "stop":
+            if (
+                s["phase"] != "idle"
+                or s["target"] != 0
+                or s["reported"] <= baseline
+                or s["reported"] <= monitor.get(db, "last_start_request", 0)
+            ):
+                continue
+        elif not (
+            s["phase"] == "active"
+            and s["target"] == target
+            and s["duration"] == minutes * 60
+            and s["start"] >= int(requested) - 30
+        ):
+            continue
+        with cloud.locked("tick"):
+            # Another command may have arrived while the API read was in flight.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                check_current()
+                if s["reported"] < monitor.get(db, "state", {}).get("reported", 0):
                     continue
-                if (action == "stop" and s["phase"] == "idle") or (
-                    action == "start"
-                    and s["phase"] == "active"
-                    and s["target"] == target
-                    and s["duration"] == minutes * 60
-                    and s["start"] >= int(requested) - 30
-                ):
-                    with cloud.locked("tick"):
-                        with db:
-                            s = monitor.observe(db, raw, now, "API", sampling_settings())
-                        publish(db, s)
-                    return {
-                        "action": action,
-                        "controller_confirmed": True,
-                        "phase": s["phase"],
-                        "temp_c": s["temp"],
-                    }
-            except (ValueError, cloud.Problem):
-                break
-        raise cloud.Problem(
-            "Request accepted, awaiting controller confirmation. Check Nootka before retrying."
-        )
+                s = monitor.observe(db, raw, now, "API", sampling_settings())
+                monitor.put(db, "last_control", dict(attempt, confirmed=True))
+            publish(db, s)
+        return {
+            "action": action,
+            "controller_confirmed": True,
+            "phase": s["phase"],
+            "temp_c": s["temp"],
+        }
+    raise cloud.Problem(
+        "Request accepted, awaiting controller confirmation. Check Nootka before retrying."
+    )
 
 
 def alerts(db, action, identifier=None, reason=None, error=None):

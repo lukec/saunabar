@@ -34,16 +34,41 @@ def main():
     if ROOT != sauna.ROOT or len(sys.argv) != 3 or sys.argv[1] not in ("start", "stop"):
         return 2
     action, issued = sys.argv[1], int(sys.argv[2]) / 1000
+    # Keep just the most recent timings per action. No raw requests or responses.
+    times = {"received": issued}
+
+    def mark(stage):
+        times[stage] = time.time()
+        try:
+            sauna.write_json(STATE / f"last-{action}.json", times)
+        except OSError:
+            pass  # A diagnostic failure must never prevent a stop.
+
+    mark("started")
     db = monitor.connect(sauna.DB)
     try:
+
+        def accepted():
+            mark("accepted")
+
         if action == "start":
             result = sauna.control(
-                db, "start", 85, 60, before_start=lambda: authorize(issued)
+                db,
+                "start",
+                85,
+                60,
+                before_start=lambda: authorize(issued),
+                accepted=accepted,
             )
         else:
-            result = sauna.control(db, "stop")
-        return 0 if result.get("controller_confirmed") else 1
+            result = sauna.control(db, "stop", accepted=accepted)
+        if result.get("controller_confirmed"):
+            mark("confirmed")
+            return 0
+        return 1
     finally:
+        if "confirmed" not in times:
+            mark("unconfirmed")
         db.close()
 
 

@@ -70,6 +70,44 @@ test('no one can write before pairing', async () => {
   assert.deepEqual(f.calls, []);
 });
 
+test('a cached idle sample cannot swallow an explicit Off', async () => {
+  const f = fixture();
+  f.data.reported -= 120;
+  await f.set(false);
+  await f.set(false);
+  assert.deepEqual(f.calls, ['stop']);
+  f.data.reported += 1;
+  await f.set(false);
+  assert.deepEqual(f.calls, ['stop', 'stop']);
+});
+
+test('two Off writes share one command, then a late idle report updates Home', async () => {
+  let finish;
+  let sends = 0;
+  const f = fixture({
+    timeout: 15,
+    execute: async () => {
+      sends++;
+      await new Promise((resolve) => {
+        finish = resolve;
+      });
+      f.data.phase = 'idle';
+    },
+  });
+  f.data.phase = 'active';
+  f.sync();
+  const events = [];
+  f.on.on('change', (change) => events.push(change.newValue));
+  await Promise.all([assert.rejects(f.set(false)), assert.rejects(f.set(false))]);
+  assert.equal(sends, 1);
+  assert.equal(await f.on.handleGetRequest(), true);
+  assert.ok(!events.includes(false));
+  finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(events.includes(false));
+  assert.equal(await f.on.handleGetRequest(), false);
+});
+
 test('reject stale, missing, pending, faulted or scheduled starts', async () => {
   for (const state of [
     { valid: false },

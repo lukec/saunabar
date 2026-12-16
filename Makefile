@@ -1,5 +1,5 @@
 PYTHON ?= /usr/bin/python3
-VERSION := 1.2.0
+VERSION := 1.2.1
 
 .PHONY: test check install package homekit homekit-check homekit-off
 

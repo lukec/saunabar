@@ -27,7 +27,13 @@ function reading(s, now = Date.now() / 1000) {
     !['idle', 'active', 'scheduled', 'ended'].includes(s.phase)
   )
     return null;
-  return { on: s.phase === 'active', temp: s.temp, phase: s.phase, pending: s.pending_start === true };
+  return {
+    on: s.phase === 'active',
+    temp: s.temp,
+    phase: s.phase,
+    pending: s.pending_start === true,
+    reported: s.reported,
+  };
 }
 
 function fault(code = HAPStatus.SERVICE_COMMUNICATION_FAILURE) {
@@ -72,9 +78,10 @@ function create({ id, read, paired, allowed, execute, timeout = 8000 }) {
     return v;
   };
   const inflight = new Map();
+  let lastOff;
   on.onGet(() => {
     const v = requireValue();
-    if (v.pending) throw fault(HAPStatus.RESOURCE_BUSY);
+    if (v.pending || (inflight.has('stop') && !v.on)) throw fault(HAPStatus.RESOURCE_BUSY);
     return v.on;
   });
   temperature.onGet(() => requireValue().temp);
@@ -88,22 +95,36 @@ function create({ id, read, paired, allowed, execute, timeout = 8000 }) {
       if (!v) throw fault();
       if (v.on) return; // Never extend a running timer.
       if (!allowed() || v.phase !== 'idle') throw fault(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
-    } else {
-      if (inflight.has('stop')) throw fault(HAPStatus.RESOURCE_BUSY);
-      if (!inflight.size && v?.phase === 'idle' && !v.pending) return;
+      lastOff = undefined;
+    } else if (
+      !inflight.size &&
+      v?.phase === 'idle' &&
+      !v.pending &&
+      lastOff?.reported === v.reported &&
+      performance.now() - lastOff.at < 5000
+    ) {
+      // Only coalesce a duplicate of our own freshly confirmed Off. A cached
+      // idle sample could predate a start from another device.
+      return;
     }
-    const job = execute(action);
-    inflight.set(action, job);
-    const clear = () => {
-      inflight.delete(action);
-      sync();
-    };
-    job.then(clear, clear);
+    let job = inflight.get(action);
+    if (!job) {
+      job = execute(action)
+        .then(() => {
+          const after = current();
+          if (!after || after.on !== value || after.pending || (!value && after.phase !== 'idle'))
+            throw fault();
+          if (!value) lastOff = { reported: after.reported, at: performance.now() };
+        })
+        .finally(() => {
+          inflight.delete(action);
+          // Publish the observed transition even after Apple's write has timed out.
+          sync();
+        });
+      inflight.set(action, job);
+    }
     try {
       await bounded(job, timeout);
-      const after = current();
-      if (!after || after.on !== value || after.pending || (!value && after.phase !== 'idle'))
-        throw fault();
     } catch (err) {
       if (err instanceof HapStatusError) throw err;
       throw fault();
@@ -121,7 +142,8 @@ function create({ id, read, paired, allowed, execute, timeout = 8000 }) {
     status.updateValue(v ? C.StatusFault.NO_FAULT : C.StatusFault.GENERAL_FAULT);
     if (v) {
       temperature.updateValue(v.temp);
-      if (!v.pending) on.updateValue(v.on);
+      if (v.on) lastOff = undefined;
+      if (!v.pending && (v.on || !inflight.has('stop'))) on.updateValue(v.on);
     }
     return v;
   }
