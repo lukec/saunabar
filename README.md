@@ -11,7 +11,7 @@ Check a Nootka sauna from the macOS menu bar, start a timed session and get a te
 You need macOS 14 or newer, Apple’s Command Line Tools, and an internet connection. The installer compiles a local copy of the app. It uses Apple’s Python 3 and the standard library. There’s no Homebrew requirement, server to run or AI service.
 
 1. If needed, run `xcode-select --install` in Terminal and finish installing the tools.
-2. Download and extract the [latest source release](../../releases/latest), then double-click **Install.command**. You can also run `/usr/bin/python3 -B install.py` from the extracted folder.
+2. Download and extract the [latest source release](https://github.com/lukec/saunabar/releases/latest), then double-click **Install.command**. You can also run `/usr/bin/python3 -B install.py` from the extracted folder.
 3. Click the thermometer in the menu bar, choose **Connect to Nootka** and enter your own account details. The session is stored in Keychain. If ordinary sign-in fails, **Reset by email** changes your Nootka password and may sign out other devices.
 4. Open **Settings → Delivery**. Alerts start off on new installs. Choose your channel and save. Open Delivery again and click **Send test message** to check the receiving device. Testing never starts the heater.
 
