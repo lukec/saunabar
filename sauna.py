@@ -20,6 +20,16 @@ SETTINGS = ROOT / "settings.json"
 SNAPSHOT = ROOT / "status.json"
 
 
+def heater_power(value):
+    try:
+        kw = float(value)
+    except (TypeError, ValueError, OverflowError):
+        kw = 0
+    if isinstance(value, bool) or not 0 < kw <= 100:
+        raise cloud.Problem("Enter heater power in kW, greater than 0 and at most 100.")
+    return kw
+
+
 def config():
     settings = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
     if not 0 < settings.get("rate", monitor.RATE) < 2:
@@ -31,6 +41,7 @@ def sampling_settings():
     settings = config()
     return {
         "rate": settings.get("rate", monitor.RATE),
+        "heater_kw": heater_power(settings.get("heater_kw", monitor.HEATER_KW)),
         "time_of_day": settings.get("time_of_day", False),
         "alerts_enabled": notifications.channel(settings) != "off",
     }
@@ -53,7 +64,7 @@ def publish(db, state, problem=None):
     s["history"] = [
         dict(r)
         for r in db.execute(
-            "SELECT start,ended,peak_c,kwh,cost_cad FROM sessions WHERE ended IS NOT NULL ORDER BY start DESC LIMIT 5"
+            "SELECT start,ended,peak_c,kwh,cost_cad,heater_kw FROM sessions WHERE ended IS NOT NULL ORDER BY start DESC LIMIT 5"
         )
     ]
     s["trend"] = [
@@ -76,6 +87,8 @@ def publish(db, state, problem=None):
     s["receipt"] = monitor.get(db, "receipt")
     s["time_of_day"] = bool(settings.get("time_of_day"))
     s["rate"] = settings.get("rate", monitor.RATE)
+    s["heater_kw"] = heater_power(settings.get("heater_kw", monitor.HEATER_KW))
+    s["duty"] = monitor.DUTY
     write_json(SNAPSHOT, s)
     return s
 
@@ -309,6 +322,23 @@ def configure(db, args):
     return set_channel(db, name, fields)
 
 
+def power_setting(db, value=None):
+    # Estimates are local. No controller request, alert or session change.
+    with cloud.locked("tick"):
+        settings = config()
+        if value is not None:
+            if value == "default":
+                settings.pop("heater_kw", None)
+            else:
+                settings["heater_kw"] = heater_power(value)
+            write_json(SETTINGS, settings)
+            if SNAPSHOT.exists():
+                previous = json.loads(SNAPSHOT.read_text())
+                publish(db, previous, previous.get("problem"))
+        kw = heater_power(settings.get("heater_kw", monitor.HEATER_KW))
+        return f"{kw:g} kW at {monitor.DUTY:.0%} duty, ~{kw*monitor.DUTY:g} kWh per hour."
+
+
 def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -328,6 +358,8 @@ def main():
         "peak-off",
     ):
         sub.add_parser(name)
+    power = sub.add_parser("power", help="Show or set estimated heater power for future sessions.")
+    power.add_argument("kw", nargs="?", metavar="KW|default")
     alert = sub.add_parser(
         "alerts", help="Choose the channel or send one test with saved settings."
     )
@@ -361,6 +393,9 @@ def main():
         cloud.sign_in(password, email)
     db = monitor.connect(DB)
     try:
+        if args.action == "power":
+            print(power_setting(db, args.kw))
+            return 0
         if args.action in ("alerts", "sms-off", "sms-on"):
             if args.action == "alerts":
                 result = configure(db, args)

@@ -7,6 +7,8 @@ from datetime import datetime
 from statistics import median
 
 RATE = 0.1408
+HEATER_KW = 9.0
+DUTY = 0.8
 HOT = 80
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -17,7 +19,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   start INTEGER PRIMARY KEY, last_on INTEGER NOT NULL, planned_end INTEGER NOT NULL,
   ended INTEGER, initial_c REAL, peak_c REAL, hot_at INTEGER, kwh REAL, cost_cad REAL,
   rate REAL, time_of_day INTEGER, notified INTEGER DEFAULT 0, next_update INTEGER,
-  ended_reason TEXT);
+  ended_reason TEXT, heater_kw REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY, session_start INTEGER, kind TEXT, due INTEGER,
   message TEXT, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0,
@@ -30,6 +32,13 @@ def connect(path):
     db = sqlite3.connect(path, timeout=8)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    if not any(r["name"] == "heater_kw" for r in db.execute("PRAGMA table_info(sessions)")):
+        # Existing sessions were priced with the original fixed 2.5 kW assumption.
+        # Serialize the migration if the CLI and the monitor start together.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not any(r["name"] == "heater_kw" for r in db.execute("PRAGMA table_info(sessions)")):
+                db.execute("ALTER TABLE sessions ADD COLUMN heater_kw REAL NOT NULL DEFAULT 2.5")
     return db
 
 
@@ -97,9 +106,10 @@ def normalize(raw, now):
     }
 
 
-def cost(start, end, rate=RATE, tod=False):
+def cost(start, end, rate=RATE, tod=False, heater_kw=HEATER_KW):
     """BC Hydro residential energy, before tax, fixed fees and rate riders."""
-    kwh = max(0, end - start) * 2.5 * 0.8 / 3600
+    average_kw = heater_kw * DUTY
+    kwh = max(0, end - start) * average_kw / 3600
     amount = kwh * rate
     if tod:
         p = start
@@ -107,7 +117,7 @@ def cost(start, end, rate=RATE, tod=False):
             hour = datetime.fromtimestamp(p).hour
             q = min(end, (p // 60 + 1) * 60)
             adj = 0.05 if 16 <= hour < 21 else (-0.05 if hour >= 23 or hour < 7 else 0)
-            amount += (q - p) * 2 / 3600 * adj
+            amount += (q - p) * average_kw / 3600 * adj
             p = q
     return round(kwh, 5), round(amount, 6)
 
@@ -187,7 +197,7 @@ def close_session(db, row, end, now, reason, enabled):
     start = row["start"]
     end = max(row["last_on"], min(end, row["planned_end"]))
     seconds = end - start
-    kwh, amount = cost(start, end, row["rate"], bool(row["time_of_day"]))
+    kwh, amount = cost(start, end, row["rate"], bool(row["time_of_day"]), row["heater_kw"])
     db.execute(
         "UPDATE sessions SET ended=?,kwh=?,cost_cad=?,ended_reason=? WHERE start=?",
         (end, kwh, amount, reason, start),
@@ -266,8 +276,8 @@ def observe(db, raw, now, source, settings):
         if not row:
             db.execute(
                 """INSERT OR IGNORE INTO sessions
-            (start,last_on,planned_end,initial_c,peak_c,rate,time_of_day)
-            VALUES(?,?,?,?,?,?,?)""",
+            (start,last_on,planned_end,initial_c,peak_c,rate,time_of_day,heater_kw)
+            VALUES(?,?,?,?,?,?,?,?)""",
                 (
                     start,
                     stamp,
@@ -276,6 +286,7 @@ def observe(db, raw, now, source, settings):
                     temp,
                     settings.get("rate", RATE),
                     int(settings.get("time_of_day", False)),
+                    settings.get("heater_kw", HEATER_KW),
                 ),
             )
         db.execute(

@@ -42,6 +42,8 @@ struct StateFile: Decodable {
   var alert_error: String?
   var receipt: String?
   var rate: Double?
+  var heater_kw: Double?
+  var duty: Double?
   var time_of_day: Bool?
   var active: Bool { phase == "active" }
   var fresh: Bool {
@@ -68,6 +70,7 @@ final class Model: ObservableObject {
   @Published var page = 0
   @Published var target = 85
   @Published var minutes = 60
+  @Published var power = ""
   var polling = false
   var button: NSStatusBarButton?
   func read() {
@@ -128,7 +131,7 @@ final class Model: ObservableObject {
         ok = proc.terminationStatus == 0
         let result = String(decoding: data, as: UTF8.self).trimmingCharacters(
           in: .whitespacesAndNewlines)
-        if values != nil || args.first == "alerts" || !ok {
+        if values != nil || args.first == "alerts" || args.first == "power" || !ok {
           msg =
             result.count <= 180 && !result.contains("\n")
             ? result : "Could not confirm. Check the Nootka app."
@@ -249,6 +252,11 @@ struct Trend: View {
 }
 struct Panel: View {
   @ObservedObject var model: Model
+  private var rating: Double { f.heater_kw ?? 9 }
+  private var powerInput: String {
+    model.power.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(
+      of: ",", with: ".")
+  }
   var f: StateFile { model.info }
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
@@ -413,14 +421,35 @@ struct Panel: View {
       }.buttonStyle(.plain)
       Divider()
       Small("Energy estimate")
-      Text(String(format: "2.5 kW × 80%%  ·  %.2f¢/kWh", (f.rate ?? 0.1408) * 100))
+      HStack {
+        Text("Heater rating")
+        Spacer()
+        TextField("9", text: $model.power).textFieldStyle(.roundedBorder)
+          .multilineTextAlignment(.trailing).frame(width: 58)
+          .accessibilityLabel("Heater rating in kilowatts")
+        Text("kW")
+        Button("Save") { model.run(["power", powerInput]) }
+          .disabled(powerInput.isEmpty || Double(powerInput) == rating)
+      }
+      .onAppear { model.power = String(format: "%g", rating) }
+      .onChange(of: rating) { _, new in model.power = String(format: "%g", new) }
+      let duty = f.duty ?? 0.8
+      let price = f.rate ?? 0.1408
+      Text(
+        String(
+          format: "%.0f%% duty  ·  %.2f¢/kWh  ·  ~CA$%.2f/hr", duty * 100, price * 100,
+          rating * duty * price)
+      )
+      .font(.callout).foregroundStyle(mint)
       Toggle(
         "BC Hydro time-of-day pricing",
         isOn: Binding(
           get: { f.time_of_day == true }, set: { model.run([$0 ? "peak-on" : "peak-off"]) })
       ).toggleStyle(.switch)
-      Text("Applies to new sessions. Adds 5¢/kWh from 4–9 pm and subtracts 5¢ from 11 pm–7 am.")
-        .font(.callout).foregroundStyle(.secondary)
+      Text(
+        "Estimates only. New sessions use the saved rating. Time-of-day pricing adds 5¢/kWh from 4–9 pm and subtracts 5¢ from 11 pm–7 am."
+      )
+      .font(.callout).foregroundStyle(.secondary)
       Divider()
       Button("Connect to Nootka…") {
         model.page = 1

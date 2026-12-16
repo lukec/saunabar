@@ -1,6 +1,7 @@
 """Offline tests. All contacts with macOS Keychain, SMS and the controller are mocked."""
 
 import fcntl
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime
@@ -84,7 +85,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(self.queued(), ["start", "eta", "eta", "stop"])
         row = self.db.execute("select message from outbox where kind='stop'").fetchone()
         self.assertIn("40m 00s", row[0])
-        self.assertIn("CA$0.19", row[0])
+        self.assertIn("CA$0.68", row[0])
         for r in self.db.execute("select message from outbox"):
             self.assertLessEqual(len(sms.prepare(r[0])), 155)
 
@@ -126,9 +127,37 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(s["eta"]["basis"], "flat")
 
     def test_cost(self):
-        self.assertEqual(monitor.cost(T, T + 3600), (2, 0.2816))
+        self.assertEqual(monitor.cost(T, T + 3600), (7.2, 1.01376))
+        self.assertEqual(monitor.cost(T, T + 3600, heater_kw=7.5), (6, 0.8448))
+        self.assertEqual(monitor.cost(T, T + 3600, heater_kw=2.5), (2, 0.2816))
         p = int(datetime(2026, 12, 15, 15, 30).timestamp())
-        self.assertEqual(monitor.cost(p, p + 3600, tod=True), (2, 0.3316))
+        self.assertEqual(monitor.cost(p, p + 3600, tod=True), (7.2, 1.19376))
+        self.assertEqual(monitor.cost(p, p + 3600, tod=True, heater_kw=7.5), (6, 0.9948))
+
+    def test_power_at_start_is_preserved_when_preference_changes(self):
+        with self.db:
+            monitor.observe(self.db, raw(T), T, "API", {"heater_kw": 7.5})
+            self.add(1000, phase="idle")
+            self.add(1100, start=T + 1100)
+        rows = self.db.execute("SELECT heater_kw,kwh FROM sessions ORDER BY start").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(7.5, 1.66667), (9.0, None)])
+
+    def test_old_session_keeps_original_rating_and_cost_after_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.sqlite3"
+            db = sqlite3.connect(path)
+            db.executescript(monitor.SCHEMA.replace(", heater_kw REAL NOT NULL", ""))
+            db.execute(
+                "INSERT INTO sessions(start,last_on,planned_end,ended,kwh,cost_cad) "
+                "VALUES(1,3500,3601,3601,2,0.2816)"
+            )
+            db.commit()
+            db.close()
+            for _ in range(2):
+                db = monitor.connect(path)
+                row = db.execute("SELECT heater_kw,kwh,cost_cad FROM sessions").fetchone()
+                self.assertEqual(tuple(row), (2.5, 2, 0.2816))
+                db.close()
 
     def test_expiry_and_replacement(self):
         self.add(300, duration=900)
@@ -234,11 +263,11 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(self.queued(), ["start", "stop"])
         text = self.db.execute("select message from outbox where kind='stop'").fetchone()[0]
         self.assertIn("3m 07s", text)
-        self.assertIn("1.5 cents", text)
-        self.assertIn("0.10 kWh", text)
+        self.assertIn("5.3 cents", text)
+        self.assertIn("0.37 kWh", text)
         row = self.db.execute("select peak_c,cost_cad from sessions").fetchone()
         self.assertEqual(row[0], 10)
-        self.assertAlmostEqual(row[1], 0.014628)
+        self.assertAlmostEqual(row[1], 0.052659)
 
     def test_muted(self):
         for t in (0, 120, 180, 840):

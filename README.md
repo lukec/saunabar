@@ -45,6 +45,9 @@ The executable is `~/bin/sauna`. Use its full path if `~/bin` isn’t on your PA
 sauna status           # Query the controller
 sauna snapshot         # Last local result, no network request
 sauna history          # Recent sessions as JSON
+sauna power            # Show the heater rating used for estimates
+sauna power 7.5        # Assume a 7.5 kW heater for future sessions
+sauna power default    # Return to the 9 kW default
 sauna alerts           # Show the selected channel
 sauna alerts imessage  # Configure interactively
 sauna alerts twilio    # Configure with hidden prompts
@@ -69,7 +72,8 @@ The accepted inputs are 30–90°C and 15–60 minutes. Controller support can v
 
 - A user LaunchAgent checks status every minute, including while idle, to catch sessions started elsewhere. SQLite retains samples every 15 minutes idle, every minute during a session, and at significant transitions. Controller reports can lag. Keep the Mac awake, the user signed in and Keychain available. Closing the menu leaves the monitor running.
 - Estimates combine the median temperature slope over recent readings with past warm-ups at similar temperatures. A cold start or flat readings may leave too little data for a forecast.
-- Cost assumes 2.5 kW at 80% duty, or 2 kWh per hour. The default is 0.1408 CAD/kWh, based on [BC Hydro Tier 2](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/tiered.html). Change the `rate` value in local settings for a different energy price. [Time-of-day pricing](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/time-of-day.html) is optional and uses Mac local time. Costs exclude taxes and fixed charges.
+- Set **Settings → Energy estimate → Heater rating** in kW and click **Save**. The default is 9 kW. [Nootka lists 7.5 and 9 kW models](https://nootkasaunas.com/pages/faqs). At an assumed 80% duty cycle, these use about 6 and 7.2 kWh respectively in one hour. Changing the estimate has no effect on heating. Each session keeps the rating saved when it was first observed. Older sessions retain their original 2.5 kW assumption.
+- The default energy price is 0.1408 CAD/kWh, based on [BC Hydro Tier 2](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/tiered.html). Change the `rate` value in local settings for a different energy price. [Time-of-day pricing](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/time-of-day.html) is optional and uses Mac local time. Costs exclude taxes and fixed charges.
 - Settings, recipients, outgoing alert text, readings and session history stay under `~/Library/Application Support/SaunaBar/`. Protect that folder. Session and Twilio secrets are stored separately in Keychain. Nootka receives API requests. The selected messaging service receives the message and destination.
 - The app is installed in `~/Applications/SaunaBar.app`. The jobs are `local.saunabar.menu` and `local.saunabar.monitor` in `~/Library/LaunchAgents/`. The monitor uses the installed copy of the code, so the source folder can be moved after installation.
 
@@ -89,3 +93,7 @@ Move the two corresponding LaunchAgent plist files, the SaunaBar app and `~/bin/
 `make test` runs offline tests with simulated data. `make check` also builds a temporary signed app, compiles the Messages script and exercises its argument handling without sending. `make install` installs the current checkout. `make package` creates a source ZIP from the committed Git tree and prints its SHA-256 digest.
 
 The SwiftUI front end calls the Python CLI. The monitor and CLI share a local outbox. The iMessage option launches a short-lived instance of the signed app to talk to Messages using Apple events. The CLI never reads incoming messages. The API client draws on [John Vert’s Nootka protocol notes](https://github.com/jvert/nootka-home-assistant/blob/main/docs/protocol.md).
+
+## License
+
+SaunaBar is available under the [MIT License](LICENSE).

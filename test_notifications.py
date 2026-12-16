@@ -106,6 +106,21 @@ class Routing(unittest.TestCase):
         with patch.object(sms, "load", return_value=KEYS), self.assertRaises(cloud.Problem):
             n.updated({}, "twilio", {"to": SENDER})
 
+    def test_power_is_local_and_keeps_delivery_settings(self):
+        settings = {"channel": "twilio", "rate": 0.25, "phone": PHONE}
+        sauna.write_json(sauna.SETTINGS, settings)
+        sauna.write_json(sauna.SNAPSHOT, {"checked": 123, "valid": False})
+        self.assertIn("9 kW", sauna.power_setting(self.db))
+        self.assertIn("7.5 kW", sauna.power_setting(self.db, "7.5"))
+        self.assertEqual(sauna.sampling_settings()["heater_kw"], 7.5)
+        updated = json.loads(sauna.SNAPSHOT.read_text())
+        self.assertEqual((updated["heater_kw"], updated["checked"]), (7.5, 123))
+        for bad in ["nan", "inf", "9000", "0", "-1", "invalid"]:
+            with self.assertRaises(cloud.Problem):
+                sauna.power_setting(self.db, bad)
+        self.assertIn("9 kW", sauna.power_setting(self.db, "default"))
+        self.assertEqual(sauna.config(), settings)
+
     def test_switch_preserves_preferences_and_cancels_queued_delivery(self):
         sauna.write_json(
             sauna.SETTINGS, {"sms": True, "phone": PHONE, "rate": 0.25, "time_of_day": True}
