@@ -22,6 +22,8 @@ When the room is clear and you intend to heat, say “Hey Siri, turn on the saun
 
 ## Troubleshooting and removal
 
+In one test the cloud accepted On in under a second and the controller recorded the start about 45 seconds later. [The timing study](../docs/timing.md) explains why a timeout can precede a successful start. To update an existing accessory, run `make homekit` from the new release while idle. Your pairing and start preference are preserved.
+
 - Run `make homekit-check` to check the installed job, pairing status, temperature and local Bonjour resolution without printing any codes. Resolution on the Mac alone cannot prove the iPhone can reach it. The check also shows the most recent Home start and stop times when available. “Accepted” means Nootka returned success. “Confirmed” means SaunaBar saw the matching controller report. Times are measured from receipt on the Mac.
 - Off can interrupt a start that’s waiting for controller confirmation. Multiple Off taps during the same request share one command. A cached idle reading alone never dismisses an Off request. If shutdown remains unconfirmed, new starts are blocked for at least the first minute after the stop request. Always check the controller before another start.
 

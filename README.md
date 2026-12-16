@@ -25,6 +25,8 @@ Point a local coding agent at [the SaunaBar skill](.agents/skills/saunabar/SKILL
 
 Follow the [Apple Home setup guide](homekit/README.md) to add a **Sauna** switch and a temperature sensor. This optional feature uses Node.js and Homebridge’s HomeKit library. Run `make homekit` to install or update it, then open **Settings → Apple Home** in SaunaBar. Pairing enables temperature readings and stop requests. A separate switch on the Mac permits starts at 85°C for 60 minutes. This also allows starts from other Home members, scenes and automations.
 
+**Seeing “No Response”?** A command may still take effect. Check the heater before retrying. SaunaBar keeps checking for confirmation for up to 90 seconds after a HomeKit command. [Read the timing study](docs/timing.md) for the measured delays and what happened when we closed the iPhone app.
+
 ## Choose where alerts go
 
 | Channel | Setup | What to expect |
