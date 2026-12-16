@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,7 +21,6 @@ PYTHON = "/usr/bin/python3"
 DOMAIN = "gui/" + str(os.getuid())
 MENU = "local.saunabar.menu"
 MONITOR = "local.saunabar.monitor"
-os.umask(0o077)
 
 
 def app(directory):
@@ -96,10 +96,24 @@ def service(label, args, **schedule):
         raise SystemExit("LaunchAgent name conflict")
     subprocess.run(["launchctl", "bootout", DOMAIN + "/" + label], capture_output=True, check=False)
     path.write_bytes(plistlib.dumps(conf))
-    subprocess.run(["launchctl", "bootstrap", DOMAIN, str(path)], check=True)
+    # bootout returns while the old label can still be unloading. Retry only
+    # the transient launchd EIO response, never a heater or messaging action.
+    for delay in (0, 0.25, 0.5, 1, 2, 3):
+        time.sleep(delay)
+        result = subprocess.run(
+            ["launchctl", "bootstrap", DOMAIN, str(path)], check=False, capture_output=True
+        )
+        if result.returncode == 0:
+            return
+        if result.returncode != 5:
+            break
+    raise SystemExit(
+        f"Could not load {label} (launchctl {result.returncode}). Rerun Install.command after logging in."
+    )
 
 
 def main():
+    os.umask(0o077)
     if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 14:
         raise SystemExit("SaunaBar requires macOS 14 or newer.")
     if sys.argv[1:] == ["--check-build"]:
