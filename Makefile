@@ -1,7 +1,7 @@
 PYTHON ?= /usr/bin/python3
-VERSION := 1.1.0
+VERSION := 1.2.0
 
-.PHONY: test check install package
+.PHONY: test check install package homekit homekit-check homekit-off
 
 test:
 	$(PYTHON) -B -m unittest discover
@@ -11,6 +11,15 @@ check: test
 
 install:
 	$(PYTHON) -B install.py
+
+homekit: install
+	$(PYTHON) -B homekit/setup.py
+
+homekit-check:
+	$(PYTHON) -B homekit/check.py
+
+homekit-off:
+	$(PYTHON) -B homekit/setup.py --disable
 
 package: check
 	mkdir -p dist

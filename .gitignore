@@ -11,6 +11,14 @@ __pycache__/
 *.py[cod]
 .ruff_cache/
 .pytest_cache/
+node_modules/
+pairings/
+identity.json
+setup.json
+health.json
+allow-start
+request
+*.uri
 *.lock
 *.log
 *.sqlite*

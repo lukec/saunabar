@@ -98,10 +98,12 @@ def tick(db):
         return publish(db, s, reason)
 
 
-def control(db, action, target=None, minutes=None):
-    # No scheduled job, polling path or message can enter this function.
+def control(db, action, target=None, minutes=None, *, before_start=None):
+    # The monitor and alerts do not call this. Apple Home rechecks start permission.
     with cloud.locked("control"):
         if action == "start":
+            if before_start is not None:
+                before_start()
             pair, raw = cloud.state()
             s = monitor.normalize(raw, int(time.time()))
             if not s["valid"] or s["phase"] != "idle" or s["fault"] or s["target"] != 0:
@@ -128,7 +130,10 @@ def control(db, action, target=None, minutes=None):
             raise cloud.Problem("Unsupported command.")
         requested = time.time()
         try:
-            cloud.command(pair, action, target, minutes)
+            if action == "start" and before_start is not None:
+                cloud.command(pair, action, target, minutes, before_start=before_start)
+            else:
+                cloud.command(pair, action, target, minutes)
         except cloud.Problem:
             raise cloud.Problem(
                 "Control not confirmed. Check Nootka before trying again."

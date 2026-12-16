@@ -8,7 +8,7 @@ Check a Nootka sauna from the macOS menu bar, start a timed session and get a te
 
 ## Install on your Mac
 
-You need macOS 14 or newer, Apple’s Command Line Tools, and an internet connection. The installer compiles a local copy of the app. It uses Apple’s Python 3 and the standard library. There’s no Homebrew requirement, server to run or AI service.
+You need macOS 14 or newer, Apple’s Command Line Tools, and an internet connection. The installer compiles a local copy of the app. It uses Apple’s Python 3 and the standard library. The core app needs no Homebrew, Node.js or AI service.
 
 1. If needed, run `xcode-select --install` in Terminal and finish installing the tools.
 2. Download and extract the [latest source release](https://github.com/lukec/saunabar/releases/latest), then double-click **Install.command**. You can also run `/usr/bin/python3 -B install.py` from the extracted folder.
@@ -16,6 +16,14 @@ You need macOS 14 or newer, Apple’s Command Line Tools, and an internet connec
 4. Open **Settings → Delivery**. Alerts start off on new installs. Choose your channel and save. Open Delivery again and click **Send test message** to check the receiving device. Testing never starts the heater.
 
 The build is signed locally on your Mac. This is a source release, without a notarized download. Installing again preserves history, login and alert settings. Run the installer while the sauna is idle.
+
+### Install with an agent
+
+Point a local coding agent at [the SaunaBar skill](.agents/skills/saunabar/SKILL.md) in this checkout. An example request is “Use the SaunaBar skill to install the app, preserve my alert settings and verify a fresh temperature. Leave the heater alone.” The monitor works independently after installation.
+
+### Apple Home and Siri
+
+Follow the [Apple Home setup guide](homekit/README.md) to add a **Sauna** switch and a temperature sensor. This optional feature uses Node.js and Homebridge’s HomeKit library. Run `make homekit` to install or update it, then open **Settings → Apple Home** in SaunaBar. Pairing enables temperature readings and stop requests. A separate switch on the Mac permits starts at 85°C for 60 minutes. This also allows starts from other Home members, scenes and automations.
 
 ## Choose where alerts go
 
@@ -55,7 +63,7 @@ To import existing environment variables once, set `SAUNABAR_TO`, `TWILIO_ACCOUN
 | `sauna start 85 60` | Start at 85°C for 60 minutes. These are also the defaults. |
 | `sauna stop` | Request shutdown and check for a new idle report. |
 
-The accepted inputs are 30–90°C and 15–60 minutes. Controller support can vary. Start requires a recent idle report, no reported fault and a matching owned device. A successful HTTP response alone doesn’t confirm heating or shutdown. If confirmation times out, check the sauna directly before retrying. Messages and background jobs cannot start the heater. Alerts depend on network and controller reports, so always check the heater if uncertain.
+The accepted inputs are 30–90°C and 15–60 minutes. Controller support can vary. Start requires a recent idle report, no reported fault and a matching owned device. A successful HTTP response alone doesn’t confirm heating or shutdown. If confirmation times out, check the sauna directly before retrying. Polling and messages never start the heater. Alerts depend on network and controller reports, so always check the heater if uncertain.
 
 ## How it runs
 
@@ -67,7 +75,7 @@ The accepted inputs are 30–90°C and 15–60 minutes. Controller support can v
 
 ## Stop or remove
 
-Stopping the monitor does **not** shut off an active sauna. Verify the heater is off first.
+Stopping the monitor does **not** shut off an active sauna. Verify the heater is off first. If you installed the Apple Home accessory, remove Sauna in Home and run `make homekit-off` from the source folder before removing SaunaBar.
 
 ```sh
 launchctl bootout "gui/$(id -u)/local.saunabar.monitor"

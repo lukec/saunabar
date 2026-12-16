@@ -226,7 +226,7 @@ def state():
     return pair, result.get("data", result) if isinstance(result, dict) else None
 
 
-def command(pair, action, target=None, minutes=None):
+def command(pair, action, target=None, minutes=None, *, before_start=None):
     if owner(pair["access"]) != pair["device"]:
         raise Problem("The owner account changed. Sign in again.")
     payload = {"saunaId": pair["device"]}
@@ -239,6 +239,8 @@ def command(pair, action, target=None, minutes=None):
         ):
             raise Problem("Choose 30–90 °C and 15–60 minutes.")
         payload.update(temperature=target, timer=minutes, delay=0)
+        if before_start is not None:
+            before_start()
     elif action != "stop":
         raise Problem("Unsupported control.")
     request("/sessions/" + action, pair["access"], body=payload)

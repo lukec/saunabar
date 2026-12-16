@@ -259,7 +259,7 @@ struct Panel: View {
         if model.busy { ProgressView().controlSize(.small) }
         if model.page != 0 {
           Button("Back") {
-            model.page = model.page == 5 ? 3 : 0
+            model.page = [5, 6].contains(model.page) ? 3 : 0
             model.feedback = ""
           }.disabled(model.busy)
         } else {
@@ -282,6 +282,7 @@ struct Panel: View {
       case 3: settings
       case 4: history
       case 5: AlertSettings(model: model)
+      case 6: AppleHomeView()
       default: dashboard
       }
       if !model.feedback.isEmpty {
@@ -398,6 +399,18 @@ struct Panel: View {
         .callout
       ).foregroundStyle(.secondary)
       if let r = f.receipt { Text("Last alert · " + r).foregroundStyle(mint) }
+      Button {
+        model.page = 6
+        model.feedback = ""
+      } label: {
+        HStack {
+          Image(systemName: "house")
+          Text("Apple Home")
+          Spacer()
+          Text("Siri").foregroundStyle(mint)
+          Image(systemName: "chevron.right").font(.caption)
+        }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+      }.buttonStyle(.plain)
       Divider()
       Small("Energy estimate")
       Text(String(format: "2.5 kW × 80%%  ·  %.2f¢/kWh", (f.rate ?? 0.1408) * 100))
@@ -481,6 +494,25 @@ final class Agent: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     if !pop.isShown { toggle() }
     return true
   }
+}
+if CommandLine.arguments.dropFirst().first == "--apple-home-service" {
+  // Keep the signed app responsible for its Node child so that macOS can
+  // attribute local network permission to SaunaBar, independently of the UI.
+  guard CommandLine.arguments.count == 3 else { exit(2) }
+  let node = CommandLine.arguments[2]
+  guard node.hasPrefix("/"), URL(fileURLWithPath: node).lastPathComponent == "node"
+  else { exit(2) }
+  let service = Process()
+  // The accessory exits on EOF even if launchd kills this process during an update.
+  service.standardInput = Pipe()
+  service.executableURL = URL(fileURLWithPath: node)
+  service.arguments = [folder.appendingPathComponent("AppleHome/server.js").path]
+  service.environment = [
+    "HOME": FileManager.default.homeDirectoryForCurrentUser.path, "PATH": "/usr/bin:/bin",
+  ]
+  do { try service.run() } catch { exit(1) }
+  service.waitUntilExit()
+  exit(service.terminationStatus)
 }
 if CommandLine.arguments.dropFirst().first == "--deliver-imessage" {
   print(MessageBridge.submit())
