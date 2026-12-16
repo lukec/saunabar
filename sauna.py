@@ -111,7 +111,22 @@ def tick(db):
         return publish(db, s, reason)
 
 
-def control(db, action, target=None, minutes=None, *, before_start=None, accepted=None):
+def confirmation_delays(action, homekit):
+    """Bound background checks even when the device never publishes a new report."""
+    early = (0.5, 0.8, 1, 1.4, 1.6) if action == "stop" else ()
+    if not homekit:
+        # Keep foreground CLI and menu calls responsive.
+        yield from (early + (3, 4, 5, 5, 5) if early else (2, 3, 5, 5, 5, 5, 5))
+        return
+    deadline = time.monotonic() + 90
+    for delay in early + (2,) * 45:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        yield min(remaining, delay)
+
+
+def control(db, action, target=None, minutes=None, *, before_start=None, accepted=None, homekit=False):
     # The monitor and alerts do not call this. Apple Home rechecks start permission.
     with cloud.locked("control"):
         last = monitor.get(db, "last_control", {})
@@ -119,7 +134,7 @@ def control(db, action, target=None, minutes=None, *, before_start=None, accepte
             if (
                 last.get("action") == "stop"
                 and not last.get("confirmed")
-                and time.time() - last["requested"] < 60
+                and time.time() - last["requested"] < last.get("guard_seconds", 60)
             ):
                 raise cloud.Problem("A stop is still unconfirmed. Check the controller.")
             if before_start is not None:
@@ -149,6 +164,7 @@ def control(db, action, target=None, minutes=None, *, before_start=None, accepte
             "id": last.get("id", 0) + 1,
             "action": action,
             "requested": requested,
+            "guard_seconds": 90 if homekit else 60,
         }
         baseline = monitor.get(db, "state", {}).get("reported", 0)
         with db:
@@ -172,16 +188,20 @@ def control(db, action, target=None, minutes=None, *, before_start=None, accepte
             raise cloud.Problem("Superseded by a newer command. Check the controller.")
 
     # Check quickly during Home's response window. Only repeat reads, never writes.
-    waits = (0.5, 0.8, 1, 1.4, 1.6, 3, 4, 5, 5, 5) if action == "stop" else (2, 3, 5, 5, 5, 5, 5)
-    for wait in waits:
+    failures = 0
+    for wait in confirmation_delays(action, homekit):
         time.sleep(wait)
         check_current()
         try:
             _, raw = cloud.state()
             now = int(time.time())
             s = monitor.normalize(raw, now)
-        except (ValueError, TypeError, cloud.Problem):
+        except (ValueError, TypeError, cloud.Problem) as exc:
+            failures += 1
+            if failures >= 3 or "HTTP 429" in str(exc):
+                break
             continue
+        failures = 0
         if s["reported"] < int(requested) or not s["valid"]:
             continue
         if action == "stop":

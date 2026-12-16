@@ -95,7 +95,8 @@ async function main() {
     try {
       // Arguments are fixed. The HomeKit process never handles cloud credentials.
       await run('/usr/bin/python3', ['-B', path.join(__dirname, 'control.py'), action, issued], {
-        timeout: 90000,
+        // Allow time for dispatch plus the 90-second read-only confirmation window.
+        timeout: 130000,
         maxBuffer: 2048,
         env: { HOME: os.homedir(), PATH: '/usr/bin:/bin' },
       });

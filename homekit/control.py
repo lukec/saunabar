@@ -59,9 +59,10 @@ def main():
                 60,
                 before_start=lambda: authorize(issued),
                 accepted=accepted,
+                homekit=True,
             )
         else:
-            result = sauna.control(db, "stop", accepted=accepted)
+            result = sauna.control(db, "stop", accepted=accepted, homekit=True)
         if result.get("controller_confirmed"):
             mark("confirmed")
             return 0

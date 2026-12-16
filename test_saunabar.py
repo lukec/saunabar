@@ -404,6 +404,61 @@ class MonitorTest(unittest.TestCase):
             refresh.assert_called_once()
             post.assert_called_once_with("/sessions/stop", "renewed", body={"saunaId": 1})
 
+    def test_delayed_homekit_start_reports_once_without_a_second_post(self):
+        elapsed = 0.0
+
+        def wait(delay):
+            nonlocal elapsed
+            elapsed += delay
+
+        def state():
+            if elapsed < 46:
+                return {}, raw(T - 90, phase="idle")
+            return {}, raw(T + 46, start=T + 45)
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(cloud, "ROOT", Path(home)),
+            patch.object(cloud, "state", side_effect=state),
+            patch.object(cloud, "command") as post,
+            patch.object(sauna, "config", return_value={}),
+            patch.object(sauna, "publish"),
+            patch("time.time", side_effect=lambda: T + elapsed),
+            patch("time.monotonic", side_effect=lambda: elapsed),
+            patch("time.sleep", side_effect=wait),
+        ):
+            result = sauna.control(self.db, "start", 85, 60, homekit=True)
+            self.assertTrue(result["controller_confirmed"])
+            self.assertEqual(elapsed, 46)
+            post.assert_called_once()
+
+    def test_background_checks_are_bounded_under_network_delay(self):
+        for action in ("start", "stop"):
+            elapsed = 0.0
+            with patch("time.monotonic", return_value=elapsed) as clock:
+                for delay in sauna.confirmation_delays(action, True):
+                    self.assertGreater(delay, 0)
+                    self.assertLessEqual(delay, 2)
+                    elapsed += delay
+                    self.assertLessEqual(elapsed, 90)
+                    elapsed += 0.17
+                    clock.return_value = elapsed
+            self.assertGreaterEqual(elapsed, 90)
+
+    def test_rate_limit_ends_homekit_confirmation_without_replay(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.object(cloud, "ROOT", Path(home)),
+            patch.object(cloud, "session", return_value={}),
+            patch.object(cloud, "command") as post,
+            patch.object(cloud, "state", side_effect=cloud.Problem("HTTP 429")) as read,
+            patch("time.sleep"),
+            self.assertRaisesRegex(cloud.Problem, "awaiting"),
+        ):
+            sauna.control(self.db, "stop", homekit=True)
+        post.assert_called_once()
+        read.assert_called_once()
+
     def test_command_waits_for_new_controller_report(self):
         with (
             tempfile.TemporaryDirectory() as home,
