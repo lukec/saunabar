@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""SaunaBar CLI and local monitor. No network listener or AI services."""
+
+import argparse
+import getpass
+import json
+import os
+import sqlite3
+import sys
+import time
+import warnings
+
+import cloud
+import monitor
+import notifications
+
+ROOT = cloud.ROOT
+DB = ROOT / "sauna.sqlite3"
+SETTINGS = ROOT / "settings.json"
+SNAPSHOT = ROOT / "status.json"
+
+
+def config():
+    settings = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
+    if not 0 < settings.get("rate", monitor.RATE) < 2:
+        raise cloud.Problem("Invalid electricity rate.")
+    return settings
+
+
+def sampling_settings():
+    settings = config()
+    return {
+        "rate": settings.get("rate", monitor.RATE),
+        "time_of_day": settings.get("time_of_day", False),
+        "alerts_enabled": notifications.channel(settings) != "off",
+    }
+
+
+def write_json(path, value):
+    tmp = path.with_name("." + path.name + "." + str(os.getpid()))
+    tmp.write_text(json.dumps(value, allow_nan=False, ensure_ascii=False))
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def publish(db, state, problem=None):
+    s = dict(state or {})
+    s["problem"] = problem
+    s["api"] = s.get("source") == "API" and not problem
+    s["updated"] = int(time.time())
+    request_at = monitor.get(db, "last_start_request", 0)
+    s["pending_start"] = bool(request_at and s.get("reported", 0) <= request_at)
+    s["history"] = [
+        dict(r)
+        for r in db.execute(
+            "SELECT start,ended,peak_c,kwh,cost_cad FROM sessions WHERE ended IS NOT NULL ORDER BY start DESC LIMIT 5"
+        )
+    ]
+    s["trend"] = [
+        dict(r)
+        for r in db.execute(
+            "SELECT reported,temp_c FROM samples WHERE observed>=? ORDER BY observed DESC LIMIT 120",
+            (s["updated"] - 24 * 3600,),
+        )
+    ][::-1]
+    # Include the current live point without changing the idle database cadence.
+    if s.get("valid") and (not s["trend"] or s["reported"] > s["trend"][-1]["reported"]):
+        s["trend"].append({"reported": s["reported"], "temp_c": s["temp"]})
+    s["pending"] = db.execute("SELECT count(*) FROM outbox WHERE status='pending'").fetchone()[0]
+    s["alert_error"] = monitor.get(db, "alert_error")
+    settings = config()
+    s["channel"] = notifications.channel(settings)
+    s["sms"] = s["channel"] == "twilio"
+    s["has_phone"] = bool(settings.get("phone"))
+    s["has_imessage"] = bool(settings.get("imessage_to") or s["has_phone"])
+    s["receipt"] = monitor.get(db, "receipt")
+    s["time_of_day"] = bool(settings.get("time_of_day"))
+    s["rate"] = settings.get("rate", monitor.RATE)
+    write_json(SNAPSHOT, s)
+    return s
+
+
+def tick(db):
+    try:
+        _, raw = cloud.state()
+        with db:
+            s = monitor.observe(db, raw, int(time.time()), "API", sampling_settings())
+            monitor.put(db, "last_check", int(time.time()))
+        return publish(db, s)
+    except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error, cloud.Problem) as exc:
+        s = monitor.get(db, "state", {})
+        s.update(valid=False, eta=None)
+        reason = "No current report. Check the connection."
+        if isinstance(exc, cloud.Expired) or (
+            isinstance(exc, cloud.Problem) and "Keychain" in str(exc)
+        ):
+            reason = "Sign in for direct API access."
+        return publish(db, s, reason)
+
+
+def control(db, action, target=None, minutes=None):
+    # No scheduled job, polling path or message can enter this function.
+    with cloud.locked("control"):
+        if action == "start":
+            pair, raw = cloud.state()
+            s = monitor.normalize(raw, int(time.time()))
+            if not s["valid"] or s["phase"] != "idle" or s["fault"] or s["target"] != 0:
+                raise cloud.Problem(
+                    "Start refused. A recent idle report with no fault is required."
+                )
+            if int(time.time()) - s["reported"] > 360:
+                raise cloud.Problem("Start refused. Wait for the next controller report.")
+            previous = monitor.get(db, "last_start_request", 0)
+            if time.time() - previous < 90 or s["reported"] <= previous:
+                raise cloud.Problem("A start was already requested. Check the controller.")
+            with db:
+                monitor.put(db, "last_start_request", int(time.time()))
+            with cloud.locked("tick"):
+                publish(db, dict(s, source="API"))
+        elif action == "stop":
+            # A stop remains available even if the temperature report is stale.
+            pair = cloud.session()
+            try:
+                cloud.owner(pair["access"])
+            except cloud.Expired:
+                pair, _ = cloud.state()
+        else:
+            raise cloud.Problem("Unsupported command.")
+        requested = time.time()
+        try:
+            cloud.command(pair, action, target, minutes)
+        except cloud.Problem:
+            raise cloud.Problem(
+                "Control not confirmed. Check Nootka before trying again."
+            ) from None
+        for wait in (2, 3, 5, 5, 5, 5, 5):
+            time.sleep(wait)
+            try:
+                _, raw = cloud.state()
+                now = int(time.time())
+                s = monitor.normalize(raw, now)
+                if s["reported"] < int(requested) or not s["valid"]:
+                    continue
+                if (action == "stop" and s["phase"] == "idle") or (
+                    action == "start"
+                    and s["phase"] == "active"
+                    and s["target"] == target
+                    and s["duration"] == minutes * 60
+                    and s["start"] >= int(requested) - 30
+                ):
+                    with cloud.locked("tick"):
+                        with db:
+                            s = monitor.observe(db, raw, now, "API", sampling_settings())
+                        publish(db, s)
+                    return {
+                        "action": action,
+                        "controller_confirmed": True,
+                        "phase": s["phase"],
+                        "temp_c": s["temp"],
+                    }
+            except (ValueError, cloud.Problem):
+                break
+        raise cloud.Problem(
+            "Request accepted, awaiting controller confirmation. Check Nootka before retrying."
+        )
+
+
+def alerts(db, action, identifier=None, reason=None, error=None):
+    now = int(time.time())
+    with cloud.locked("outbox"), db:
+        if action == "next":
+            db.execute(
+                """UPDATE outbox SET status='expired' WHERE status='pending'
+                AND ((kind='stop' AND due<?) OR (kind!='stop' AND due<?))""",
+                (now - 3600, now - 180),
+            )
+            db.execute(
+                "UPDATE outbox SET status='uncertain' WHERE status='sending' AND due<?",
+                (now - 180,),
+            )
+            row = db.execute(
+                "SELECT id,message FROM outbox WHERE status='pending' AND due<=? ORDER BY id LIMIT 1",
+                (now,),
+            ).fetchone()
+            if row:
+                db.execute(
+                    "UPDATE outbox SET status='sending',attempts=attempts+1 WHERE id=?",
+                    (row["id"],),
+                )
+                return dict(row)
+            return {}
+        if action not in ("sent", "failed") or type(identifier) is not int:
+            raise cloud.Problem("Unknown delivery result.")
+        new_status = {"sent": "sent", "failed": "uncertain"}[action]
+        db.execute(
+            "UPDATE outbox SET status=? WHERE id=? AND status='sending'", (new_status, identifier)
+        )
+        monitor.put(db, "receipt", reason)
+        monitor.put(
+            db,
+            "alert_error",
+            None if action == "sent" else (error or "Check alert delivery. No automatic retries."),
+        )
+        return {"result": new_status}
+
+
+def deliver(db):
+    # Hold only the notification lock during delivery. Controls remain independent.
+    with cloud.locked("delivery"):
+        settings = config()
+        if notifications.channel(settings) == "off":
+            return
+        for _ in range(3):
+            item = alerts(db, "next")
+            if not item:
+                return
+            error = None
+            try:
+                receipt = notifications.send(settings, item["message"])
+            except cloud.Problem as exc:
+                receipt = "unconfirmed"
+                error = str(exc)
+            except Exception:  # noqa: BLE001 - never replay an ambiguous send
+                receipt = "unconfirmed"
+            result = (
+                "failed"
+                if receipt in ("failed", "undelivered", "canceled", "unconfirmed")
+                else "sent"
+            )
+            alerts(db, result, item["id"], receipt, error)
+
+
+def set_channel(db, name, fields):
+    with cloud.locked("delivery"), cloud.locked("tick"):
+        settings = notifications.updated(config(), name, fields)
+        # Alerts queued for one recipient must not follow a channel switch.
+        with db:
+            db.execute("UPDATE outbox SET status='muted' WHERE status='pending'")
+            monitor.put(db, "receipt", None)
+            monitor.put(db, "alert_error", None)
+        write_json(SETTINGS, settings)
+    return (
+        "Alerts off."
+        if name == "off"
+        else ("Twilio SMS saved." if name == "twilio" else "iMessage saved.")
+    )
+
+
+def configure(db, args):
+    name = args.channel
+    if name == "show":
+        return "Alert channel is " + notifications.channel(config()) + "."
+    if name == "test":
+        with cloud.locked("delivery"):
+            result = notifications.send(config(), notifications.TEST)
+        if result in ("failed", "undelivered", "canceled"):
+            raise cloud.Problem("The test message failed. Check your alert settings.")
+        if result == "submitted":
+            return "Test submitted to Messages. Check the receiving device."
+        return "Twilio test status is " + result + "."
+    if args.form:
+        if sys.stdin.isatty():
+            raise cloud.Problem("Use the SaunaBar alert form.")
+        fields = json.loads(sys.stdin.buffer.read(4096))
+    else:
+        fields = notifications.prompt(config(), name, args.from_env)
+    return set_channel(db, name, fields)
+
+
+def main():
+    os.umask(0o077)
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p = argparse.ArgumentParser(description="Local Nootka monitor and explicit heater controls.")
+    sub = p.add_subparsers(dest="action", required=True)
+    for name in (
+        "status",
+        "tick",
+        "service",
+        "stop",
+        "history",
+        "login",
+        "snapshot",
+        "sms-on",
+        "sms-off",
+        "peak-on",
+        "peak-off",
+    ):
+        sub.add_parser(name)
+    alert = sub.add_parser(
+        "alerts", help="Choose the channel or send one test with saved settings."
+    )
+    alert.add_argument(
+        "channel", nargs="?", choices=["show", "test", *notifications.CHANNELS], default="show"
+    )
+    source = alert.add_mutually_exclusive_group()
+    source.add_argument(
+        "--from-env", action="store_true", help="Import Twilio settings from the environment once."
+    )
+    source.add_argument("--form", action="store_true", help=argparse.SUPPRESS)
+    start = sub.add_parser(
+        "start", help="Start now, °C and minutes. Defaults to 85 °C for 60 minutes."
+    )
+    start.add_argument(
+        "temperature", type=int, nargs="?", default=85, choices=range(30, 91), metavar="C"
+    )
+    start.add_argument(
+        "minutes", type=int, nargs="?", default=60, choices=range(15, 61), metavar="MIN"
+    )
+    args = p.parse_args()
+    if args.action == "login":
+        if not sys.stdin.isatty():
+            raise cloud.Problem("Run sauna login in Terminal.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            email = getpass.getpass("Nootka email (hidden): ").strip()
+            password = getpass.getpass("Nootka password (hidden): ")
+        if not email or not password:
+            raise cloud.Problem("Both fields are required.")
+        cloud.sign_in(password, email)
+    db = monitor.connect(DB)
+    try:
+        if args.action in ("alerts", "sms-off", "sms-on"):
+            if args.action == "alerts":
+                result = configure(db, args)
+            else:
+                result = set_channel(db, "twilio" if args.action == "sms-on" else "off", {})
+            if args.action != "alerts" or args.channel not in ("show", "test"):
+                with cloud.locked("tick"):
+                    previous = json.loads(SNAPSHOT.read_text()) if SNAPSHOT.exists() else {}
+                    publish(db, previous, previous.get("problem"))
+            print(result)
+            return 0
+        if args.action in ("start", "stop"):
+            result = control(
+                db, args.action, getattr(args, "temperature", None), getattr(args, "minutes", None)
+            )
+        elif args.action == "history":
+            result = [
+                dict(r) for r in db.execute("SELECT * FROM sessions ORDER BY start DESC LIMIT 30")
+            ]
+        else:
+            with cloud.locked("tick"):
+                if args.action == "snapshot":
+                    result = json.loads(SNAPSHOT.read_text())
+                    if time.time() - result.get("checked", 0) > 125:
+                        result.update(valid=False, eta=None)
+                else:
+                    if args.action in ("peak-on", "peak-off"):
+                        settings = config()
+                        settings["time_of_day"] = args.action == "peak-on"
+                        write_json(SETTINGS, settings)
+                    result = tick(db)
+            if args.action in ("tick", "service") and result.get("pending"):
+                deliver(db)
+                with cloud.locked("tick"):
+                    if result.get("valid"):
+                        publish(db, monitor.get(db, "state", {}))
+            if args.action in ("tick", "service"):
+                return 0
+            result = {k: v for k, v in result.items() if k not in ("trend", "history")}
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
+        if args.action in ("status", "snapshot") and not result.get("valid"):
+            return 2
+        return 0
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except cloud.Problem as exc:
+        sys.exit(str(exc))
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - suppress private diagnostics
+        sys.exit(
+            "SaunaBar could not complete that operation. Check the app before retrying a control."
+        )

@@ -1,0 +1,83 @@
+# SaunaBar
+
+Check a Nootka sauna from the macOS menu bar, start a timed session and get a text when it’s warming up. The Mac talks directly to Nootka, keeps a local SQLite history and estimates when the temperature will pass 80°C. The official app can stay closed.
+
+![SaunaBar showing an example heating curve and a choice of Off, iMessage and Twilio SMS](docs/saunabar.png)
+
+*Example readings. SaunaBar is an independent project for accounts with one owned sauna. It uses an unofficial API that can change.*
+
+## Install on your Mac
+
+You need macOS 14 or newer, Apple’s Command Line Tools, and an internet connection. The installer compiles a local copy of the app. It uses Apple’s Python 3 and the standard library. There’s no Homebrew requirement, server to run or AI service.
+
+1. If needed, run `xcode-select --install` in Terminal and finish installing the tools.
+2. Download and extract the [latest source release](../../releases/latest), then double-click **Install.command**. You can also run `/usr/bin/python3 -B install.py` from the extracted folder.
+3. Click the thermometer in the menu bar, choose **Connect to Nootka** and enter your own account details. The session is stored in Keychain. If ordinary sign-in fails, **Reset by email** changes your Nootka password and may sign out other devices.
+4. Open **Settings → Delivery**. Alerts start off on new installs. Choose your channel and save. Open Delivery again and click **Send test message** to check the receiving device. Testing never starts the heater.
+
+The build is signed locally on your Mac. This is a source release, without a notarized download. Installing again preserves history, login and alert settings. Run the installer while the sauna is idle.
+
+## Choose where alerts go
+
+| Channel | Setup | What to expect |
+| --- | --- | --- |
+| Off | No account needed for alerts | Recording and estimates continue. |
+| iMessage | Sign in to Messages on the Mac. Use an iMessage phone number with country code or an Apple Account email. | Allow SaunaBar to control Messages when prompted. A successful submission doesn’t confirm delivery. Self-messages may arrive silently. |
+| Twilio SMS | Enter the destination, Account SID, Auth Token and an SMS-capable Twilio sender. Include `+` and country code for both numbers. | SaunaBar verifies the sender before saving credentials in Keychain. [Twilio messaging charges](https://www.twilio.com/en-us/sms/pricing) apply. |
+
+Only the chosen channel sends. Switching discards pending alerts from the previous configuration. There’s no automatic fallback or retry after an uncertain send. If you decline the Messages prompt, review **System Settings → Privacy & Security → Automation**. Local rebuilds may require permission again.
+
+The first alert waits for a controller report showing **more than two minutes** of activity. While the sauna warms toward a target above 80°C, another estimate goes out every ten minutes from that first alert. Updates end after the first reading above 80°C. The stop message includes duration, estimated energy and cost. Short sessions without a qualifying active report stay silent.
+
+## Terminal
+
+The executable is `~/bin/sauna`. Use its full path if `~/bin` isn’t on your PATH.
+
+```sh
+sauna status           # Query the controller
+sauna snapshot         # Last local result, no network request
+sauna history          # Recent sessions as JSON
+sauna alerts           # Show the selected channel
+sauna alerts imessage  # Configure interactively
+sauna alerts twilio    # Configure with hidden prompts
+sauna alerts test      # Send one test to the saved destination
+sauna alerts off       # Mute future alerts
+```
+
+To import existing environment variables once, set `SAUNABAR_TO`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `TWILIO_FROM_NUMBER` through your secret manager, then run `sauna alerts twilio --from-env`. The monitor uses Keychain thereafter. Keep credentials out of shell history and the repository.
+
+### Heater controls
+
+**Check the sauna and heater are clear before starting.** The menu asks for confirmation. The CLI acts immediately.
+
+| Command | Action |
+| --- | --- |
+| `sauna start 85 60` | Start at 85°C for 60 minutes. These are also the defaults. |
+| `sauna stop` | Request shutdown and check for a new idle report. |
+
+The accepted inputs are 30–90°C and 15–60 minutes. Controller support can vary. Start requires a recent idle report, no reported fault and a matching owned device. A successful HTTP response alone doesn’t confirm heating or shutdown. If confirmation times out, check the sauna directly before retrying. Messages and background jobs cannot start the heater. Alerts depend on network and controller reports, so always check the heater if uncertain.
+
+## How it runs
+
+- A user LaunchAgent checks status every minute, including while idle, to catch sessions started elsewhere. SQLite retains samples every 15 minutes idle, every minute during a session, and at significant transitions. Controller reports can lag. Keep the Mac awake, the user signed in and Keychain available. Closing the menu leaves the monitor running.
+- Estimates combine the median temperature slope over recent readings with past warm-ups at similar temperatures. A cold start or flat readings may leave too little data for a forecast.
+- Cost assumes 2.5 kW at 80% duty, or 2 kWh per hour. The default is 0.1408 CAD/kWh, based on [BC Hydro Tier 2](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/tiered.html). Change the `rate` value in local settings for a different energy price. [Time-of-day pricing](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/time-of-day.html) is optional and uses Mac local time. Costs exclude taxes and fixed charges.
+- Settings, recipients, outgoing alert text, readings and session history stay under `~/Library/Application Support/SaunaBar/`. Protect that folder. Session and Twilio secrets are stored separately in Keychain. Nootka receives API requests. The selected messaging service receives the message and destination.
+- The app is installed in `~/Applications/SaunaBar.app`. The jobs are `local.saunabar.menu` and `local.saunabar.monitor` in `~/Library/LaunchAgents/`. The monitor uses the installed copy of the code, so the source folder can be moved after installation.
+
+## Stop or remove
+
+Stopping the monitor does **not** shut off an active sauna. Verify the heater is off first.
+
+```sh
+launchctl bootout "gui/$(id -u)/local.saunabar.monitor"
+launchctl bootout "gui/$(id -u)/local.saunabar.menu"
+```
+
+Move the two corresponding LaunchAgent plist files, the SaunaBar app and `~/bin/sauna` to Trash to prevent restart at login. The history folder can be kept or backed up. To remove saved sessions, delete the `local.saunabar.v1` and `local.saunabar.sms.v1` entries in Keychain Access.
+
+## Development
+
+`make test` runs offline tests with simulated data. `make check` also builds a temporary signed app, compiles the Messages script and exercises its argument handling without sending. `make install` installs the current checkout. `make package` creates a source ZIP from the committed Git tree and prints its SHA-256 digest.
+
+The SwiftUI front end calls the Python CLI. The monitor and CLI share a local outbox. The iMessage option launches a short-lived instance of the signed app to talk to Messages using Apple events. The CLI never reads incoming messages. The API client draws on [John Vert’s Nootka protocol notes](https://github.com/jvert/nootka-home-assistant/blob/main/docs/protocol.md).
