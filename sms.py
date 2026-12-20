@@ -90,7 +90,9 @@ def prepare(text):
     if (
         not text.isascii()
         or len(text) > 155
-        or not text.startswith(("SAUNA ON ", "SAUNA OFF ", "SAUNA HEATING ", "SAUNA TEST "))
+        or not text.startswith(
+            ("SAUNA ON ", "SAUNA OFF ", "SAUNA HEATING ", "SAUNA READY ", "SAUNA TEST ")
+        )
     ):
         raise cloud.Problem("Invalid SaunaBar message.")
     return text

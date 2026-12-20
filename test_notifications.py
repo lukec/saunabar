@@ -191,6 +191,18 @@ class Routing(unittest.TestCase):
             n.send({"channel": "imessage", "imessage_to": ADDRESS}, "other text")
         self.assertTrue(sms.prepare(n.TEST).startswith("SAUNA TEST -"))
 
+    def test_ready_message_on_both_channels(self):
+        message = "SAUNA READY · 82°C at 2:15 PM · 52m 07s from start."
+        with (
+            patch.object(n, "imessage", return_value="submitted") as apple,
+            patch.object(sms, "send", return_value="delivered") as twilio,
+        ):
+            n.send({"channel": "imessage", "imessage_to": ADDRESS}, message)
+            apple.assert_called_once_with(ADDRESS, message)
+            n.send({"channel": "twilio", "phone": PHONE}, message)
+            twilio.assert_called_once_with(PHONE, message)
+            self.assertLessEqual(len(sms.prepare(message)), 155)
+
     def test_messages_as_a_session_channel(self):
         sauna.set_channel(self.db, "imessage", {"to": ADDRESS})
         self.assertTrue(sauna.sampling_settings()["alerts_enabled"])

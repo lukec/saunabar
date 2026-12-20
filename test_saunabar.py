@@ -77,17 +77,65 @@ class MonitorTest(unittest.TestCase):
         self.add(780, temp=34)
         self.assertEqual(self.queued(), ["start", "eta"])
         self.add(1380, temp=80)
-        self.assertEqual(self.queued(), ["start", "eta", "eta"])
+        self.assertEqual(self.queued(), ["start", "eta", "ready"])
+        self.assertIn(
+            "80°C", self.db.execute("SELECT message FROM outbox WHERE kind='ready'").fetchone()[0]
+        )
+        self.assertEqual(
+            self.db.execute("SELECT status FROM outbox WHERE kind='eta'").fetchone()[0],
+            "superseded",
+        )
         self.assertEqual(self.add(1440, temp=81)["eta"]["basis"], "measured")
+        self.assertEqual(self.db.execute("SELECT hot_at FROM sessions").fetchone()[0], T + 1440)
         self.add(2100, temp=79)
         self.add(2400, phase="idle")
         self.add(2460, phase="idle")
-        self.assertEqual(self.queued(), ["start", "eta", "eta", "stop"])
+        self.assertEqual(self.queued(), ["start", "eta", "ready", "stop"])
         row = self.db.execute("select message from outbox where kind='stop'").fetchone()
         self.assertIn("40m 00s", row[0])
         self.assertIn("CA$0.68", row[0])
         for r in self.db.execute("select message from outbox"):
             self.assertLessEqual(len(sms.prepare(r[0])), 155)
+
+    def test_ready_timing_uses_first_controller_report_not_poll_or_delivery(self):
+        self.add(0, temp=2)
+        self.add(180, temp=6)
+        self.add(3090, temp=78)
+        # Crossing less than one sample interval after the previous observation.
+        with self.db:
+            monitor.observe(
+                self.db, raw(T + 3107, temp=82), T + 3135, "API", {"alerts_enabled": True}
+            )
+        self.add(3180, temp=82)
+        self.add(3240, temp=78)
+        self.add(3300, temp=82)
+        self.assertEqual(self.queued().count("ready"), 1)
+        message = self.db.execute("SELECT message FROM outbox WHERE kind='ready'").fetchone()[0]
+        self.assertEqual(
+            message, f"SAUNA READY · 82°C at {monitor.clock(T + 3107)} · 51m 47s from start."
+        )
+        self.assertTrue(sms.prepare(message).startswith("SAUNA READY - 82 C"))
+
+    def test_ready_respects_two_minute_rule_and_no_fake_time_for_hot_start(self):
+        self.add(0, temp=78)
+        self.add(90, temp=80)
+        self.add(120, temp=82)
+        self.assertEqual(self.queued(), [])
+        self.add(180, temp=82)
+        self.assertEqual(self.queued(), ["ready"])
+        self.assertIn("1m 30s", self.db.execute("SELECT message FROM outbox").fetchone()[0])
+        self.add(240, phase="idle")
+        self.add(300, temp=82, start=T + 300)
+        self.add(480, temp=82, start=T + 300)
+        self.assertEqual(self.queued(), ["ready", "stop", "start"])
+
+    def test_ready_requires_fresh_healthy_active_reading_and_alerts(self):
+        self.add(0, temp=10)
+        self.add(180, temp=26)
+        monitor.observe(self.db, raw(T + 400, temp=82), T + 600, "API", {"alerts_enabled": True})
+        self.add(780, temp=82, err="fault")
+        monitor.observe(self.db, raw(T + 900, temp=82), T + 900, "API", {})
+        self.assertEqual(self.queued(), ["start"])
 
     def test_stale_does_not_end_session(self):
         self.add(0)
@@ -113,13 +161,131 @@ class MonitorTest(unittest.TestCase):
         self.assertTrue(monitor.normalize(raw(T, err="fault"), T)["fault"])
 
     def test_forecast_and_history(self):
-        self.add(0, temp=21)
-        self.add(60, temp=23)
-        s = self.add(120, temp=25)
-        self.assertEqual(s["eta"]["at"], T + 1800)
+        # No history and only two minutes of data. Wait for a real trend.
+        for n in range(0, 121, 60):
+            state = self.add(n, temp=21 + n / 30)
+        self.assertIsNone(state["eta"]["at"])
+        for n in range(180, 901, 60):
+            state = self.add(n, temp=21 + n / 30)
+        self.assertEqual(state["eta"]["at"], T + 1800)
         self.add(1800, temp=81)
         self.add(2000, phase="idle")
-        self.assertEqual(self.add(2500, temp=21, start=T + 2500)["eta"]["basis"], "history")
+        first = self.add(2500, temp=21, start=T + 2500)
+        self.assertEqual(first["eta"]["basis"], "history")
+        self.assertEqual(first["eta"]["at"], T + 4300)
+        # An exact prior reading beats a nearby reading from a minute earlier.
+        self.assertEqual(self.add(2560, temp=23, start=T + 2500)["eta"]["at"], T + 4300)
+
+    def test_single_cold_jump_does_not_drive_the_start_message(self):
+        for t, c in [(0, 2), (60, 2), (120, 2), (180, 6)]:
+            s = self.add(t, temp=c)
+        self.assertEqual(s["eta"]["basis"], "waiting")
+        self.assertEqual(self.queued(), ["start"])
+        self.assertIn("Learning", self.db.execute("SELECT message FROM outbox").fetchone()[0])
+
+    def test_reportable_threshold(self):
+        self.assertEqual(monitor.hot_reading([(0, 66), (60, 70), (120, 78)]), 82)
+        self.assertEqual(monitor.hot_reading([(0, 72), (60, 76), (120, 80)]), 84)
+        self.assertEqual(monitor.hot_reading([(0, 78), (60, 79), (120, 80)]), 81)
+        self.assertEqual(monitor.hot_reading([(0, 78), (60, 78.5), (120, 79)]), 80.5)
+
+    def test_ambiguous_early_curve_defers_to_history_when_available(self):
+        # With minute-rounded times these early levels can support several
+        # very different extrapolations. Neither warrants a precise ETA.
+        steps = [(60 * m, 14 + 4 * i) for i, m in enumerate([0, 6, 7, 9, 10, 12, 14])]
+        self.assertIsNone(monitor.curve_seconds(steps, 0))
+        for offset in (0, 4000):
+            for t, temp in steps:
+                eta = self.add(offset + t, temp=temp, start=T + offset)["eta"]
+            if not offset:
+                self.assertEqual(eta["basis"], "waiting")
+                self.add(3300, temp=82)
+                self.add(3600, phase="idle")
+            else:
+                self.assertEqual(eta["basis"], "history")
+                self.assertEqual(eta["at"], T + offset + 3300)
+
+    def test_slowing_heat_and_repeated_readings(self):
+        # Synthetic 4-degree reports, with successively longer intervals.
+        for m, c in [
+            (0, 6),
+            (3, 10),
+            (6, 18),
+            (7, 22),
+            (8, 26),
+            (10, 30),
+            (11, 34),
+            (13, 38),
+            (15, 42),
+            (17, 46),
+            (19, 50),
+            (22, 54),
+            (25, 58),
+            (29, 62),
+            (33, 66),
+        ]:
+            s = self.add(m * 60, temp=c)
+        self.assertEqual(s["eta"]["basis"], "curve")
+        self.assertGreater(s["eta"]["at"], T + 50 * 60)
+        self.assertLess(s["eta"]["at"], T + 60 * 60)
+        for m in (34, 35, 36, 37, 38):
+            self.assertEqual(self.add(m * 60, temp=66)["eta"], s["eta"])
+        self.assertIsNone(self.add(46 * 60, temp=66)["eta"]["at"])
+
+    def test_early_history_uses_first_arrival_and_a_similar_cabin(self):
+        self.add(0, temp=2)
+        self.add(180, temp=6)
+        self.add(240, temp=6)
+        self.add(900, temp=42)
+        self.add(3300, temp=82)
+        self.add(3600, phase="idle")
+        self.add(5000, temp=2, start=T + 5000)
+        eta = self.add(5180, temp=6, start=T + 5000)["eta"]
+        self.assertEqual(eta["basis"], "history")
+        self.assertEqual(eta["at"], T + 5000 + 3300)
+        self.assertEqual(eta, self.add(5240, temp=6, start=T + 5000)["eta"])
+        self.assertIn(
+            "around",
+            self.db.execute(
+                "SELECT message FROM outbox WHERE session_start=? AND kind='start'", (T + 5000,)
+            ).fetchone()[0],
+        )
+        # Already warm at switch-on. A cold-start visit to 42 isn't comparable.
+        self.assertIsNone(self.add(6000, temp=42, start=T + 6000)["eta"]["at"])
+
+    def test_faster_live_pace_adjusts_the_historical_prediction(self):
+        self.add(0, temp=21)
+        self.add(900, temp=51)
+        self.add(2400, temp=81)
+        self.add(2500, phase="idle")
+        for n in range(0, 901, 60):
+            eta = self.add(3000 + n, temp=21 + n / 30, start=T + 3000)["eta"]
+        self.assertEqual(eta["basis"], "history + curve")
+        self.assertGreater(eta["at"], T + 3000 + 1800)
+        self.assertLess(eta["at"], T + 3000 + 2400)
+
+    def test_no_forecast_in_the_past_when_the_latest_report_is_delayed(self):
+        self.add(0, temp=75)
+        self.add(60, temp=77)
+        late = monitor.observe(self.db, raw(T + 120, temp=79), T + 220, "API", {})
+        self.assertTrue(late["valid"])
+        self.assertIsNone(late["eta"]["at"])
+
+    def test_replay_never_learns_from_the_future_or_a_short_session(self):
+        early = self.add(0, temp=6)
+        self.add(60, phase="idle")
+        self.assertIsNone(self.add(600, temp=6, start=T + 600)["eta"]["at"])
+        self.add(3000, temp=82, start=T + 600)
+        self.add(3200, phase="idle")
+        self.assertEqual(monitor.estimate(self.db, early), early["eta"])
+
+    def test_warm_restart_can_use_a_short_trend_and_respects_timer(self):
+        self.add(0, temp=70, duration=300)
+        self.add(120, temp=74, duration=300)
+        eta = self.add(240, temp=78, duration=300)["eta"]
+        self.assertEqual(eta["at"], T + 360)
+        self.assertIn("past the timer", eta["text"])
+        self.assertIsNone(self.add(270, temp=74, duration=300)["eta"]["at"])
 
     def test_plateau(self):
         for t in range(0, 360, 60):

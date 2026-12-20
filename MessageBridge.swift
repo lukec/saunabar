@@ -48,8 +48,9 @@ enum MessageBridge {
         options: .regularExpression) != nil,
       let body = input["text"], body.count <= 250,
       !body.contains(where: { $0.isNewline }),
-      ["SAUNA ON · ", "SAUNA HEATING · ", "SAUNA OFF · ", "SAUNA TEST · "].contains(
-        where: body.hasPrefix),
+      ["SAUNA ON · ", "SAUNA HEATING · ", "SAUNA READY · ", "SAUNA OFF · ", "SAUNA TEST · "]
+        .contains(
+          where: body.hasPrefix),
       let script = NSAppleScript(source: scriptSource)
     else { return "invalid" }
     return invoke(script, address, body)

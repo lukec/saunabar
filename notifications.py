@@ -152,7 +152,10 @@ def send(settings, text):
     name = channel(settings)
     if name == "off":
         raise cloud.Problem("Choose an alert channel before sending a test.")
-    if not (text == TEST or text.startswith(("SAUNA ON · ", "SAUNA OFF · ", "SAUNA HEATING · "))):
+    if not (
+        text == TEST
+        or text.startswith(("SAUNA ON · ", "SAUNA OFF · ", "SAUNA HEATING · ", "SAUNA READY · "))
+    ):
         raise cloud.Problem("Invalid alert.")
     to = destination(settings, name)
     validate(name, to)

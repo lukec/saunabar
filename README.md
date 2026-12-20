@@ -37,7 +37,19 @@ Follow the [Apple Home setup guide](homekit/README.md) to add a **Sauna** switch
 
 Only the chosen channel sends. Switching discards pending alerts from the previous configuration. There’s no automatic fallback or retry after an uncertain send. If you decline the Messages prompt, review **System Settings → Privacy & Security → Automation**. Local rebuilds may require permission again.
 
-The first alert waits for a controller report showing **more than two minutes** of activity. While the sauna warms toward a target above 80°C, another estimate goes out every ten minutes from that first alert. Updates end after the first reading above 80°C. The stop message includes duration, estimated energy and cost. Short sessions without a qualifying active report stay silent.
+The first alert waits for a controller report showing **more than two minutes** of activity. Short sessions without a qualifying active report stay silent.
+
+- While the sauna warms toward a target above 80°C, another estimate goes out every ten minutes from that first alert.
+- The first active reading **at or above 80°C** triggers one **SAUNA READY** message with the reported temperature, time and elapsed warm-up. That ends the estimates for this session, even if the cabin cools and warms again. The elapsed time runs from the controller's start time to its first qualifying reading. The actual crossing can occur between reports. A session first seen at or above 80°C gets the ordinary start alert without an invented warm-up time.
+- The stop message includes duration, estimated energy and cost.
+
+### When will it be hot?
+
+SaunaBar predicts the **first controller reading above 80°C**. For a sensor reporting 70, 74, 78 and 82°C, that means 82°C. Each new high counts once. Repeated readings at the same temperature don't move the forecast later every minute.
+
+Early estimates use up to five completed warm-ups that reached the threshold and started within 8°C of today's initial cabin temperature. This helps distinguish a cold cabin from a warm restart. SaunaBar has no outdoor thermometer or weather feed.
+
+As the cabin heats up, the app compares a constant heating rate with curves that allow each degree to take longer. It gives the current session more weight as it progresses. If several curves fit but disagree by more than ten minutes, it falls back to history. With no good match the first alert may say **Learning the heating curve**. A stall or a temperature drop can suspend the estimate. Forecasts never change the timer or heater.
 
 ## Terminal
 
@@ -73,7 +85,6 @@ The accepted inputs are 30–90°C and 15–60 minutes. Controller support can v
 ## How it runs
 
 - A user LaunchAgent checks status every minute, including while idle, to catch sessions started elsewhere. SQLite retains samples every 15 minutes idle, every minute during a session, and at significant transitions. Controller reports can lag. Keep the Mac awake, the user signed in and Keychain available. Closing the menu leaves the monitor running.
-- Estimates combine the median temperature slope over recent readings with past warm-ups at similar temperatures. A cold start or flat readings may leave too little data for a forecast.
 - Set **Settings → Energy estimate → Heater rating** in kW and click **Save**. The default is 9 kW. [Nootka lists 7.5 and 9 kW models](https://nootkasaunas.com/pages/faqs). At an assumed 80% duty cycle, these use about 6 and 7.2 kWh respectively in one hour. Changing the estimate has no effect on heating. Each session keeps the rating saved when it was first observed. Older sessions retain their original 2.5 kW assumption.
 - The default energy price is 0.1408 CAD/kWh, based on [BC Hydro Tier 2](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/tiered.html). Change the `rate` value in local settings for a different energy price. [Time-of-day pricing](https://app.bchydro.com/accounts-billing/rates-energy-use/electricity-rates/residential-rates/time-of-day.html) is optional and uses Mac local time. Costs exclude taxes and fixed charges.
 - Settings, recipients, outgoing alert text, readings and session history stay under `~/Library/Application Support/SaunaBar/`. Protect that folder. Session and Twilio secrets are stored separately in Keychain. Nootka receives API requests. The selected messaging service receives the message and destination.

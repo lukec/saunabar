@@ -403,7 +403,9 @@ struct Panel: View {
           Image(systemName: "chevron.right").font(.caption)
         }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
       }.buttonStyle(.plain)
-      Text("After two minutes, every ten minutes while warming to over 80°C, and at shutoff.").font(
+      Text(
+        "After two minutes, every ten while warming, once at 80°C with warm-up time, and at shutoff."
+      ).font(
         .callout
       ).foregroundStyle(.secondary)
       if let r = f.receipt { Text("Last alert · " + r).foregroundStyle(mint) }

@@ -126,8 +126,84 @@ def clock(stamp):
     return datetime.fromtimestamp(stamp).strftime("%I:%M %p").lstrip("0")
 
 
+def hot_reading(levels):
+    """First report above HOT on a regular sensor grid, e.g. 78 -> 82."""
+    increments = [b[1] - a[1] for a, b in zip(levels, levels[1:])]
+    if len(increments) >= 2:
+        step = min(increments)
+        if 0.1 <= step <= 4 and all(math.isclose(d / step, round(d / step)) for d in increments):
+            temp = levels[-1][1]
+            return temp + step * (1 + math.floor((HOT - temp) / step + 1e-8))
+    return HOT + 1
+
+
+def curve_seconds(levels, start):
+    """Predict seconds remaining at the first report of the current level."""
+    at, temp = levels[-1]
+    goal = hot_reading(levels)
+    # Skip the cold sensor's initial delay and the rapid startup transient.
+    points = [(t - at, c - temp) for t, c in levels[1:] if t >= start + 360]
+    if len(points) < 6 or -points[0][1] < 16:
+        # A short extrapolation is reasonable even on a warm restart. Don't
+        # project a single early jump across the entire cold-to-hot range.
+        elapsed, rise = at - levels[0][0], temp - levels[0][1]
+        if len(levels) >= 3 and elapsed >= 90 and goal - temp <= min(8, rise):
+            return elapsed * (goal - temp) / rise
+        return None
+
+    # Fit elapsed time as a function of temperature. k=0 is constant speed.
+    # Positive k makes each additional degree take longer. Compare a few
+    # broad shapes instead of fitting a sensitive exponent to minute samples.
+    def fit(k):
+        def x(delta):
+            return math.expm1(k * delta) / k if k else delta
+
+        xs = [x(delta) for _, delta in points]
+        mean = sum(xs) / len(xs)
+        slope = sum((v - mean) * t for v, (t, _) in zip(xs, points)) / sum(
+            (v - mean) ** 2 for v in xs
+        )
+        intercept = sum(t for t, _ in points) / len(points) - slope * mean
+        error = sum((t - intercept - slope * v) ** 2 for v, (t, _) in zip(xs, points))
+        return error, slope * x(goal - temp)
+
+    # Bound the search to slowdowns up to roughly a doubling of time per
+    # degree for each 15°C rise. With noisy data, several shapes can fit the
+    # readings equally well but give very different finish times.
+    fits = [fit(i / 256) for i in range(13)]
+    error, best = min(fits)
+    # Heuristic for near ties. Allow one extra residual of two standard
+    # deviations (at least four seconds) in the sum of squared errors.
+    tolerance = max(4, 2 * math.sqrt(error / (len(points) - 2)))
+    plausible = [seconds for e, seconds in fits if e <= error + tolerance**2]
+    return best if max(plausible) - min(plausible) <= 600 else None
+
+
+def history_seconds(db, start, initial, temp):
+    """Match the same stage of earlier warm-ups with a similar cabin start."""
+    matches = [
+        r[0]
+        for r in db.execute(
+            """WITH matches AS (
+                 SELECT s.start, s.initial_c, s.hot_at - p.reported AS remaining,
+                        row_number() OVER (
+                            PARTITION BY s.start ORDER BY abs(p.temp_c-:temp), p.reported
+                        ) AS rank
+                 FROM sessions s JOIN samples p ON s.start=p.start
+                 WHERE s.start < :start AND s.ended <= :start AND s.hot_at <= s.ended
+                 AND abs(s.initial_c-:initial) <= 8 AND p.session='active'
+                 AND p.reported < s.hot_at AND abs(p.temp_c-:temp) <= 2 AND p.target > :hot
+               )
+               SELECT remaining FROM matches WHERE rank=1
+               ORDER BY abs(initial_c-:initial), start DESC LIMIT 5""",
+            {"start": start, "initial": initial, "temp": temp, "hot": HOT},
+        )
+    ]
+    return median(matches) if matches else None
+
+
 def estimate(db, state):
-    """Combine the median pairwise slope with similar completed warm-ups."""
+    """Use only controller reports available by this point in the warm-up."""
     if state["phase"] != "active" or not state["valid"]:
         return None
     temp, stamp, start = state["temp"], state["reported"], state["start"]
@@ -138,52 +214,50 @@ def estimate(db, state):
     points = list(
         db.execute(
             """SELECT reported,avg(temp_c) FROM samples
-        WHERE start=? AND session='active' AND reported>=? AND reported<=?
-        GROUP BY reported ORDER BY reported""",
-            (start, stamp - 900, stamp),
+               WHERE start=? AND session='active' AND reported>=? AND reported<? AND observed<=?
+               GROUP BY reported ORDER BY reported""",
+            (start, start, stamp, state["checked"]),
         )
     )
-    if not points or points[-1][0] != stamp:
-        points.append((stamp, temp))
-    slopes = [
-        (b[1] - a[1]) * 60 / (b[0] - a[0])
-        for i, a in enumerate(points)
-        for b in points[i + 1 :]
-        if b[0] - a[0] >= 90
-    ]
-    history = [
-        r[0]
-        for r in db.execute(
-            """SELECT s.hot_at-max(p.reported)
-         FROM sessions s JOIN samples p ON s.start=p.start
-         WHERE s.hot_at IS NOT NULL AND s.start!=? AND p.reported<s.hot_at
-         AND p.session='active' AND abs(p.temp_c-?)<=2 AND p.target>80
-         GROUP BY s.start ORDER BY s.start DESC LIMIT 15""",
-            (start, temp),
-        )
-    ]
-    slope = median(slopes) if slopes else None
-    if slope is not None and slope <= 0.05 and len(points) >= 5:
-        return {"at": None, "text": "Temperature has levelled off. ETA uncertain", "basis": "flat"}
-    trend = max(1, 81 - temp) * 60 / slope if slope and slope > 0.05 else None
-    if history:
-        remaining = median(history)
-        if trend:
-            weight = min(0.65, len(slopes) / 30)
-            remaining = remaining * (1 - weight) + trend * weight
-        basis = "history + trend" if trend else "history"
-    elif trend:
-        remaining = trend
-        basis = "recent trend"
+    points.append((stamp, temp))
+    levels = []
+    for t, c in points:
+        if not levels or c > levels[-1][1]:
+            levels.append((t, c))
+    reached, peak = levels[-1]
+    # A coarse controller may hold the same value for several minutes near
+    # the top. Allow longer steps as the observed rate slows, up to 15 min.
+    gaps = [b[0] - a[0] for a, b in zip(levels, levels[1:])]
+    patience = max(300, min(900, 2.5 * median(gaps[-3:]))) if gaps else 300
+    if temp < peak or stamp - reached >= patience:
+        return {"at": None, "text": "Temperature stalled or fell. ETA uncertain", "basis": "flat"}
+
+    past = history_seconds(db, start, levels[0][1], temp)
+    live = curve_seconds(levels, start)
+    if live is not None and past is not None:
+        # Lean on matched history early, then give today's pace more weight.
+        weight = min(0.8, (reached - start) / 2400)
+        remaining = past * (1 - weight) + live * weight
+        basis = "history + curve"
+    elif past is not None:
+        remaining, basis = past, "history"
+    elif live is not None:
+        remaining, basis = live, "curve"
     else:
-        return {"at": None, "text": "Learning the heating rate", "basis": "waiting"}
-    eta = stamp + math.ceil(remaining / 60) * 60
+        return {"at": None, "text": "Learning the heating curve", "basis": "waiting"}
+    eta = reached + round(remaining)
+    if eta <= max(stamp, state["checked"]):
+        return {
+            "at": None,
+            "text": "Waiting for a temperature rise. ETA uncertain",
+            "basis": "flat",
+        }
     if eta >= start + state["duration"]:
         text = "Above 80°C unlikely before the timer ends"
         if eta - stamp <= 7200:
-            text = "Above 80°C around " + clock(eta) + " if heating continues past the timer"
+            text = "Above 80°C around " + clock(eta + 30) + " if heating continues past the timer"
         return {"at": eta, "text": text, "basis": basis}
-    return {"at": eta, "text": "Above 80°C around " + clock(eta), "basis": basis}
+    return {"at": eta, "text": "Above 80°C around " + clock(eta + 30), "basis": basis}
 
 
 def queue(db, start, kind, when, text):
@@ -191,6 +265,31 @@ def queue(db, start, kind, when, text):
         "INSERT OR IGNORE INTO outbox(session_start,kind,due,message) VALUES(?,?,?,?)",
         (start, kind, when, text),
     )
+
+
+def queue_ready(db, row, now):
+    """One ready alert per session, timed from the controller's first threshold report."""
+    if row["notified"] and row["next_update"] is None:
+        return
+    start = row["start"]
+    first = db.execute(
+        """SELECT reported, temp_c FROM samples WHERE start=? AND session='active'
+           AND temp_c>=? ORDER BY reported LIMIT 1""",
+        (start, HOT),
+    ).fetchone()
+    if not first:
+        return
+    stamp, temp = first
+    minutes, seconds = divmod(stamp - start, 60)
+    text = f"SAUNA READY · {temp:g}°C at {clock(stamp)} · {minutes}m {seconds:02d}s from start."
+    db.execute(
+        """UPDATE outbox SET status='superseded' WHERE session_start=?
+           AND kind='eta' AND status='pending'""",
+        (start,),
+    )
+    queue(db, start, "ready", now, text)
+    # No more estimates, even if the temperature subsequently dips.
+    db.execute("UPDATE sessions SET notified=1,next_update=NULL WHERE start=?", (start,))
 
 
 def close_session(db, row, end, now, reason, enabled):
@@ -230,7 +329,7 @@ def observe(db, raw, now, source, settings):
     last = db.execute("SELECT * FROM samples ORDER BY observed DESC LIMIT 1").fetchone()
     period = 900 if phase == "idle" else 60
     changed = not last or phase != last["session"] or start != last["start"]
-    crossed = active and last and temp > HOT and last["temp_c"] <= HOT
+    crossed = active and last and (last["temp_c"] < HOT <= temp or last["temp_c"] == HOT < temp)
     if changed or crossed or now - last["observed"] >= period - 3:
         db.execute(
             "INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?,?,?,?)",
@@ -301,7 +400,9 @@ def observe(db, raw, now, source, settings):
         eta = estimate(db, s)
         s["eta"] = eta
         if enabled and row and stamp - start > 120 and now < planned:
-            if not row["notified"]:
+            if temp >= HOT and row["initial_c"] < HOT and not s["fault"]:
+                queue_ready(db, row, now)
+            elif not row["notified"]:
                 queue(
                     db,
                     start,
@@ -310,9 +411,15 @@ def observe(db, raw, now, source, settings):
                     f"SAUNA ON · Started {clock(start)} · {temp:g}°C. " + eta["text"] + ".",
                 )
                 db.execute(
-                    "UPDATE sessions SET notified=1,next_update=? WHERE start=?", (now + 600, start)
+                    "UPDATE sessions SET notified=1,next_update=? WHERE start=?",
+                    (now + 600 if temp < HOT else None, start),
                 )
-            elif row["hot_at"] is None and now >= row["next_update"] and s["target"] > 80:
+            elif (
+                row["hot_at"] is None
+                and row["next_update"] is not None
+                and now >= row["next_update"]
+                and s["target"] > HOT
+            ):
                 queue(db, start, "eta", now, f"SAUNA HEATING · {temp:g}°C. " + eta["text"] + ".")
                 db.execute("UPDATE sessions SET next_update=? WHERE start=?", (now + 600, start))
     put(db, "state", s)
