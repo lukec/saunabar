@@ -61,12 +61,7 @@ def publish(db, state, problem=None):
     s["updated"] = int(time.time())
     request_at = monitor.get(db, "last_start_request", 0)
     s["pending_start"] = bool(request_at and s.get("reported", 0) <= request_at)
-    s["history"] = [
-        dict(r)
-        for r in db.execute(
-            "SELECT start,ended,peak_c,kwh,cost_cad,heater_kw FROM sessions WHERE ended IS NOT NULL ORDER BY start DESC LIMIT 5"
-        )
-    ]
+    s["history"] = monitor.visit_history(db, 5, completed_only=True)
     s["trend"] = [
         dict(r)
         for r in db.execute(
@@ -126,7 +121,9 @@ def confirmation_delays(action, homekit):
         yield min(remaining, delay)
 
 
-def control(db, action, target=None, minutes=None, *, before_start=None, accepted=None, homekit=False):
+def control(
+    db, action, target=None, minutes=None, *, before_start=None, accepted=None, homekit=False
+):
     # The monitor and alerts do not call this. Apple Home rechecks start permission.
     with cloud.locked("control"):
         last = monitor.get(db, "last_control", {})
@@ -356,7 +353,7 @@ def power_setting(db, value=None):
                 previous = json.loads(SNAPSHOT.read_text())
                 publish(db, previous, previous.get("problem"))
         kw = heater_power(settings.get("heater_kw", monitor.HEATER_KW))
-        return f"{kw:g} kW at {monitor.DUTY:.0%} duty, ~{kw*monitor.DUTY:g} kWh per hour."
+        return f"{kw:g} kW at {monitor.DUTY:.0%} duty, ~{kw * monitor.DUTY:g} kWh per hour."
 
 
 def main():
@@ -369,7 +366,6 @@ def main():
         "tick",
         "service",
         "stop",
-        "history",
         "login",
         "snapshot",
         "sms-on",
@@ -378,6 +374,8 @@ def main():
         "peak-off",
     ):
         sub.add_parser(name)
+    history = sub.add_parser("history", help="Recent sauna visits, including a current visit.")
+    history.add_argument("--runs", action="store_true", help="Show individual controller runs.")
     power = sub.add_parser("power", help="Show or set estimated heater power for future sessions.")
     power.add_argument("kw", nargs="?", metavar="KW|default")
     alert = sub.add_parser(
@@ -432,9 +430,13 @@ def main():
                 db, args.action, getattr(args, "temperature", None), getattr(args, "minutes", None)
             )
         elif args.action == "history":
-            result = [
-                dict(r) for r in db.execute("SELECT * FROM sessions ORDER BY start DESC LIMIT 30")
-            ]
+            if args.runs:
+                result = [
+                    dict(r)
+                    for r in db.execute("SELECT * FROM sessions ORDER BY start DESC LIMIT 30")
+                ]
+            else:
+                result = monitor.visit_history(db, 30)
         else:
             with cloud.locked("tick"):
                 if args.action == "snapshot":

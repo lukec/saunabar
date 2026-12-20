@@ -18,7 +18,10 @@ struct Reading: Decodable {
   let reported: Double
   let temp_c: Double
 }
-struct History: Decodable { let start, ended, peak_c, cost_cad: Double }
+struct History: Decodable {
+  let start, ended, peak_c, cost_cad: Double
+  let runtime_seconds, run_count: Int?
+}
 struct StateFile: Decodable {
   var valid: Bool?
   var fault: Bool?
@@ -366,7 +369,7 @@ struct Panel: View {
           f.api == true ? "Direct API" : "Disconnected",
           systemImage: "antenna.radiowaves.left.and.right")
         Spacer()
-        Button("Sessions ›") {
+        Button("Visits ›") {
           model.page = 4
           model.feedback = ""
         }.buttonStyle(.plain)
@@ -466,17 +469,23 @@ struct Panel: View {
   }
   var history: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Small("Recent sessions")
+      Small("Recent visits")
       if (f.history ?? []).isEmpty {
-        Text("No completed sessions yet.").foregroundStyle(.secondary)
+        Text("No completed visits yet.").foregroundStyle(.secondary)
       }
       ForEach(f.history ?? [], id: \.start) { row in
         HStack {
           VStack(alignment: .leading) {
             Text(moment(row.start).formatted(date: .abbreviated, time: .shortened)).font(.headline)
-            let seconds = Int(row.ended - row.start)
-            Text("\(seconds/60)m \(seconds%60)s  ·  Peak " + degrees(row.peak_c)).foregroundStyle(
-              .secondary)
+            let seconds = row.runtime_seconds ?? Int(row.ended - row.start)
+            let runs = row.run_count ?? 1
+            Text("\(seconds/60)m \(seconds%60)s on  ·  Peak " + degrees(row.peak_c))
+              .foregroundStyle(.secondary)
+            if runs > 1 {
+              let pause = Int(row.ended - row.start) - seconds
+              Text("\(runs) runs  ·  \(pause/60)m \(pause%60)s off")
+                .font(.caption).foregroundStyle(.secondary)
+            }
           }
           Spacer()
           Text(

@@ -125,9 +125,14 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(self.queued(), ["ready"])
         self.assertIn("1m 30s", self.db.execute("SELECT message FROM outbox").fetchone()[0])
         self.add(240, phase="idle")
+        self.db.execute("UPDATE outbox SET status='sent' WHERE kind='stop'")
         self.add(300, temp=82, start=T + 300)
         self.add(480, temp=82, start=T + 300)
         self.assertEqual(self.queued(), ["ready", "stop", "start"])
+        self.assertIn(
+            "Resumed",
+            self.db.execute("SELECT message FROM outbox WHERE kind='start'").fetchone()[0],
+        )
 
     def test_ready_requires_fresh_healthy_active_reading_and_alerts(self):
         self.add(0, temp=10)
@@ -331,7 +336,21 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(self.db.execute("select ended from sessions").fetchone()[0], T + 900)
         self.add(1300, start=T + 1050)
         self.add(1600, start=T + 1500)
-        self.assertEqual(self.queued(), ["start", "stop", "start", "stop"])
+        # The first stop hadn't been delivered. A subsequent run replacement
+        # also shows active heat, so carry the prior schedule across both.
+        self.assertEqual(self.queued(), ["start", "stop", "eta"])
+        self.assertEqual(
+            self.db.execute("SELECT status FROM outbox WHERE kind='stop'").fetchone()[0],
+            "superseded",
+        )
+        self.assertEqual(monitor.visit_history(self.db, 1)[0]["run_count"], 3)
+        self.add(1610, phase="idle")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM outbox WHERE kind='stop' AND status='pending'"
+            ).fetchone()[0],
+            1,
+        )
 
     def test_claim_once_after_restart(self):
         self.add(150)

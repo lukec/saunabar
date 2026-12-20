@@ -10,6 +10,7 @@ RATE = 0.1408
 HEATER_KW = 9.0
 DUTY = 0.8
 HOT = 80
+VISIT_GAP = 5 * 60
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
   observed INTEGER PRIMARY KEY, reported INTEGER NOT NULL, temp_c REAL NOT NULL,
@@ -124,6 +125,68 @@ def cost(start, end, rate=RATE, tod=False, heater_kw=HEATER_KW):
 
 def clock(stamp):
     return datetime.fromtimestamp(stamp).strftime("%I:%M %p").lstrip("0")
+
+
+def visit_groups(db, through=None):
+    """Yield visits newest first, each containing the original runs newest first."""
+    rows = db.execute(
+        "SELECT * FROM sessions WHERE start<=? ORDER BY start DESC",
+        (through if through is not None else 2**63 - 1,),
+    )
+    group = []
+    for run in rows:
+        if group:
+            end = run["ended"]
+            if end is None or not 0 <= group[-1]["start"] - end <= VISIT_GAP:
+                yield group
+                group = []
+        group.append(run)
+    if group:
+        yield group
+
+
+def visit_summary(runs):
+    """Sum individually priced heater runs. Never charge for the pauses."""
+    first, last = runs[-1], runs[0]
+    runtime = 0
+    kwh = amount = 0.0
+    for run in runs:
+        end = run["ended"]
+        if end is None:
+            end = run["last_on"]
+            energy, price = cost(
+                run["start"], end, run["rate"], bool(run["time_of_day"]), run["heater_kw"]
+            )
+        else:
+            energy, price = run["kwh"], run["cost_cad"]
+        runtime += end - run["start"]
+        kwh += energy
+        amount += price
+    elapsed = (last["ended"] or last["last_on"]) - first["start"]
+    return {
+        "start": first["start"],
+        "ended": last["ended"],
+        "last_on": last["last_on"],
+        "run_count": len(runs),
+        "runtime_seconds": runtime,
+        "pause_seconds": elapsed - runtime,
+        "initial_c": first["initial_c"],
+        "peak_c": max(r["peak_c"] for r in runs),
+        "hot_at": min((r["hot_at"] for r in runs if r["hot_at"] is not None), default=None),
+        "kwh": round(kwh, 5),
+        "cost_cad": round(amount, 6),
+    }
+
+
+def visit_history(db, limit, *, completed_only=False):
+    visits = []
+    for runs in visit_groups(db):
+        if completed_only and runs[0]["ended"] is None:
+            continue
+        visits.append(visit_summary(runs))
+        if len(visits) >= limit:
+            break
+    return visits
 
 
 def hot_reading(levels):
@@ -267,8 +330,27 @@ def queue(db, start, kind, when, text):
     )
 
 
-def queue_ready(db, row, now):
-    """One ready alert per session, timed from the controller's first threshold report."""
+def continue_alerts(db, start):
+    """Avoid telling the user the sauna is off when a restart is already visible."""
+    runs = next(visit_groups(db, start))
+    if len(runs) == 1:
+        return
+    prior = runs[1]
+    cancelled = db.execute(
+        """UPDATE outbox SET status='superseded' WHERE session_start=?
+           AND kind='stop' AND status='pending'""",
+        (prior["start"],),
+    ).rowcount
+    # No intermission was announced. Continue the previous notification cadence.
+    if prior["notified"] and (cancelled or prior["ended_reason"] == "replaced"):
+        db.execute(
+            "UPDATE sessions SET notified=1,next_update=? WHERE start=?",
+            (prior["next_update"], start),
+        )
+
+
+def queue_ready(db, row, now, visit_start):
+    """Time the first threshold report from the beginning of the visit."""
     if row["notified"] and row["next_update"] is None:
         return
     start = row["start"]
@@ -280,8 +362,9 @@ def queue_ready(db, row, now):
     if not first:
         return
     stamp, temp = first
-    minutes, seconds = divmod(stamp - start, 60)
-    text = f"SAUNA READY · {temp:g}°C at {clock(stamp)} · {minutes}m {seconds:02d}s from start."
+    minutes, seconds = divmod(stamp - visit_start, 60)
+    origin = "visit start" if visit_start != start else "start"
+    text = f"SAUNA READY · {temp:g}°C at {clock(stamp)} · {minutes}m {seconds:02d}s from {origin}."
     db.execute(
         """UPDATE outbox SET status='superseded' WHERE session_start=?
            AND kind='eta' AND status='pending'""",
@@ -295,7 +378,6 @@ def queue_ready(db, row, now):
 def close_session(db, row, end, now, reason, enabled):
     start = row["start"]
     end = max(row["last_on"], min(end, row["planned_end"]))
-    seconds = end - start
     kwh, amount = cost(start, end, row["rate"], bool(row["time_of_day"]), row["heater_kw"])
     db.execute(
         "UPDATE sessions SET ended=?,kwh=?,cost_cad=?,ended_reason=? WHERE start=?",
@@ -307,10 +389,29 @@ def close_session(db, row, end, now, reason, enabled):
     )
     # An idle timestamp can be later than the real stop. Do not infer a >2 min
     # session solely from that later idle report.
-    if enabled and row["last_on"] - start > 120:
-        minutes, secs = divmod(seconds, 60)
+    # A brief final run can also inherit an already announced visit if the
+    # earlier OFF never went out. It still needs one closing message.
+    if enabled and reason != "replaced" and (row["last_on"] - start > 120 or row["notified"]):
+        visit = visit_summary(next(visit_groups(db, start)))
+        minutes, secs = divmod(visit["runtime_seconds"], 60)
+        kwh, amount = visit["kwh"], visit["cost_cad"]
+        count = visit["run_count"]
+        total = f" total across {count} runs" if count > 1 else ""
+        warning = ""
+        if visit["peak_c"] < HOT:
+            sample = db.execute(
+                """SELECT target FROM samples WHERE start=? AND session='active'
+                   ORDER BY reported DESC LIMIT 1""",
+                (start,),
+            ).fetchone()
+            if sample and sample["target"] >= HOT:
+                event = "Timer ended" if end == row["planned_end"] else "Stopped"
+                warning = f"{event} below 80°C (peak {visit['peak_c']:g}°C) · "
         price = f"{amount * 100:.1f} cents" if amount < 0.1 else f"CA${amount:.2f}"
-        text = f"SAUNA OFF · {minutes}m {secs:02d}s · ~{kwh:.2f} kWh · ~{price} · ended around {clock(end)}."
+        text = (
+            f"SAUNA OFF · {warning}{minutes}m {secs:02d}s{total} · "
+            f"~{kwh:.2f} kWh · ~{price} · ended around {clock(end)}."
+        )
         queue(db, start, "stop", now, text)
 
 
@@ -373,7 +474,7 @@ def observe(db, raw, now, source, settings):
     if active:
         planned = start + s["duration"]
         if not row:
-            db.execute(
+            inserted = db.execute(
                 """INSERT OR IGNORE INTO sessions
             (start,last_on,planned_end,initial_c,peak_c,rate,time_of_day,heater_kw)
             VALUES(?,?,?,?,?,?,?,?)""",
@@ -388,6 +489,8 @@ def observe(db, raw, now, source, settings):
                     settings.get("heater_kw", HEATER_KW),
                 ),
             )
+            if inserted.rowcount:
+                continue_alerts(db, start)
         db.execute(
             """UPDATE sessions SET last_on=max(last_on,?),planned_end=?,peak_c=max(peak_c,?),
                    hot_at=CASE WHEN hot_at IS NULL AND ?>80 THEN ? ELSE hot_at END
@@ -400,22 +503,24 @@ def observe(db, raw, now, source, settings):
         eta = estimate(db, s)
         s["eta"] = eta
         if enabled and row and stamp - start > 120 and now < planned:
-            if temp >= HOT and row["initial_c"] < HOT and not s["fault"]:
-                queue_ready(db, row, now)
+            runs = next(visit_groups(db, start))
+            already_hot = any(r["peak_c"] >= HOT for r in runs[1:])
+            if temp >= HOT and row["initial_c"] < HOT and not already_hot and not s["fault"]:
+                queue_ready(db, row, now, runs[-1]["start"])
             elif not row["notified"]:
-                queue(
-                    db,
-                    start,
-                    "start",
-                    now,
-                    f"SAUNA ON · Started {clock(start)} · {temp:g}°C. " + eta["text"] + ".",
-                )
+                resumed = any(r["notified"] for r in runs[1:])
+                title = "Resumed at" if resumed else "Started"
+                message = f"SAUNA ON · {title} {clock(start)} · {temp:g}°C."
+                if not already_hot:
+                    message += " " + eta["text"] + "."
+                queue(db, start, "start", now, message)
                 db.execute(
                     "UPDATE sessions SET notified=1,next_update=? WHERE start=?",
-                    (now + 600 if temp < HOT else None, start),
+                    (now + 600 if temp < HOT and not already_hot else None, start),
                 )
             elif (
-                row["hot_at"] is None
+                not already_hot
+                and row["hot_at"] is None
                 and row["next_update"] is not None
                 and now >= row["next_update"]
                 and s["target"] > HOT

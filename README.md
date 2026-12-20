@@ -40,8 +40,14 @@ Only the chosen channel sends. Switching discards pending alerts from the previo
 The first alert waits for a controller report showing **more than two minutes** of activity. Short sessions without a qualifying active report stay silent.
 
 - While the sauna warms toward a target above 80°C, another estimate goes out every ten minutes from that first alert.
-- The first active reading **at or above 80°C** triggers one **SAUNA READY** message with the reported temperature, time and elapsed warm-up. That ends the estimates for this session, even if the cabin cools and warms again. The elapsed time runs from the controller's start time to its first qualifying reading. The actual crossing can occur between reports. A session first seen at or above 80°C gets the ordinary start alert without an invented warm-up time.
-- The stop message includes duration, estimated energy and cost.
+- The first active reading **at or above 80°C** triggers one **SAUNA READY** message per visit with the temperature, time and elapsed warm-up, including any pauses. That ends estimates for the visit. The actual crossing can occur between reports. A visit first seen at or above 80°C gets the ordinary start alert without an invented warm-up time.
+- SaunaBar queues **SAUNA OFF** as soon as the controller reports a stop. If a run targeting at least 80°C ends before the visit reaches that temperature, the message flags the interruption and shows the highest reading.
+
+### Visits and timer restarts
+
+The **Visits** menu and `sauna history` group heater runs separated by **five minutes or less**. This also applies to existing records. Each visit shows total on-time, peak temperature and estimated cost. The app adds the energy and cost of each run using the settings in effect for that run. Time spent off adds no energy or cost. Stop times come from controller reports and can be approximate.
+
+If you restart after an OFF alert, the next ON alert says **Resumed**. The next OFF gives the cumulative visit totals. If the Mac already sees the restart before it can send OFF, it continues the existing alerts. The heater timer and Apple Home switch always reflect the individual run. SaunaBar never restarts the heater automatically.
 
 ### When will it be hot?
 
@@ -58,7 +64,8 @@ The executable is `~/bin/sauna`. Use its full path if `~/bin` isn’t on your PA
 ```sh
 sauna status           # Query the controller
 sauna snapshot         # Last local result, no network request
-sauna history          # Recent sessions as JSON
+sauna history          # Recent visits, including any active visit through its last report
+sauna history --runs   # Original controller sessions as JSON
 sauna power            # Show the heater rating used for estimates
 sauna power 7.5        # Assume a 7.5 kW heater for future sessions
 sauna power default    # Return to the 9 kW default
