@@ -138,7 +138,15 @@ def main():
     )
     if cli.exists() and "Local SaunaBar CLI" not in cli.read_text():
         raise SystemExit("Another sauna executable already exists in ~/bin")
-    files = ("sauna.py", "cloud.py", "monitor.py", "sms.py", "notifications.py", "README.md")
+    files = (
+        "weather.py",
+        "sauna.py",
+        "cloud.py",
+        "monitor.py",
+        "sms.py",
+        "notifications.py",
+        "README.md",
+    )
     if not all((BASE / name).is_file() for name in files):
         raise SystemExit(
             "Missing SaunaBar source files. Extract the whole release before installing."

@@ -12,6 +12,8 @@ DUTY = 0.8
 HOT = 80
 ETA_INTERVAL = 5 * 60
 VISIT_GAP = 5 * 60
+SIMILAR_CABIN = 8
+SIMILAR_OUTDOORS = 6
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
   observed INTEGER PRIMARY KEY, reported INTEGER NOT NULL, temp_c REAL NOT NULL,
@@ -27,6 +29,9 @@ CREATE TABLE IF NOT EXISTS outbox (
   message TEXT, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0,
   UNIQUE(session_start,kind,due));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS weather (
+  grid TEXT NOT NULL, hour INTEGER NOT NULL, temp_c REAL NOT NULL, fetched INTEGER NOT NULL,
+  PRIMARY KEY(grid,hour));
 """
 
 
@@ -51,6 +56,20 @@ def put(db, key, value):
 def get(db, key, default=None):
     row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return json.loads(row[0]) if row else default
+
+
+def outdoor_c(db, stamp):
+    """Use the hour of the visit or, if missing, at most the previous hour."""
+    location = get(db, "weather_grid")
+    if not location:
+        return None
+    hour = stamp // 3600 * 3600
+    row = db.execute(
+        """SELECT temp_c FROM weather WHERE grid=? AND hour BETWEEN ? AND ?
+           ORDER BY hour DESC LIMIT 1""",
+        (location, hour - 3600, hour),
+    ).fetchone()
+    return row[0] if row else None
 
 
 def normalize(raw, now):
@@ -184,7 +203,9 @@ def visit_history(db, limit, *, completed_only=False):
     for runs in visit_groups(db):
         if completed_only and runs[0]["ended"] is None:
             continue
-        visits.append(visit_summary(runs))
+        visit = visit_summary(runs)
+        visit["outdoor_c"] = outdoor_c(db, visit["start"])
+        visits.append(visit)
         if len(visits) >= limit:
             break
     return visits
@@ -273,6 +294,7 @@ def arrival(levels, temp):
 
 def prior_warmups(db, start, initial):
     """A timer change can split a single climb across several run IDs."""
+    outside = outdoor_c(db, start)
     candidates = []
     for runs in visit_groups(db, start - 1):
         first, last = runs[-1], runs[0]
@@ -280,10 +302,20 @@ def prior_warmups(db, start, initial):
             continue
         if first["initial_c"] is None or first["initial_c"] >= HOT:
             continue
-        if any(r["peak_c"] is not None and r["peak_c"] >= HOT for r in runs):
-            candidates.append((abs(first["initial_c"] - initial), first["start"], last["ended"]))
-    # visit_groups is newest first. Keep that order for equally close starts.
-    for _, prior, ended in sorted(candidates, key=lambda c: c[0])[:5]:
+        if not any(r["peak_c"] is not None and r["peak_c"] >= HOT for r in runs):
+            continue
+        delta = abs(first["initial_c"] - initial)
+        past = outdoor_c(db, first["start"]) if outside is not None else None
+        similar_weather = past is not None and abs(past - outside) <= SIMILAR_OUTDOORS
+        candidates.append((delta, similar_weather, first["start"], last["ended"]))
+
+    def rank(candidate):
+        # A warm cabin on a cold day must not be mistaken for a cold start.
+        # Prefer similar weather within each class, newest first on ties.
+        delta, similar_weather, _, _ = candidate
+        return delta > SIMILAR_CABIN, not similar_weather, delta
+
+    for _, similar_weather, prior, ended in sorted(candidates, key=rank)[:5]:
         points = db.execute(
             """SELECT reported,temp_c FROM samples WHERE start BETWEEN ? AND ?
                AND session='active' AND reported BETWEEN ? AND ? AND target>?
@@ -292,7 +324,7 @@ def prior_warmups(db, start, initial):
         )
         history = rising_levels(points)
         if len(history) >= 2 and history[-1][1] >= HOT:
-            yield history
+            yield history, similar_weather
 
 
 def rough_seconds(levels, goal, seconds_per_degree):
@@ -313,18 +345,18 @@ def history_seconds(db, start, levels):
     initial = levels[0][1]
     reached, temp = levels[-1]
     matches, rough = [], []
-    for history in prior_warmups(db, start, initial):
+    for history, similar_weather in prior_warmups(db, start, initial):
         t0, c0 = history[0]
         th, ch = history[-1]
         goal = hot_reading(levels, sensor_step(history))
         # With similar starts, compare equal rises. The sensor can report
         # 2, 6, ... 82 one day and 4, 8, ... 80 the next.
         offset = c0 - initial
-        if abs(offset) <= 8:
+        if abs(offset) <= SIMILAR_CABIN:
             here = arrival(history, temp + offset)
             finish = arrival(history, goal + offset)
             if here is not None and finish is not None and finish > here:
-                matches.append(finish - here)
+                matches.append((similar_weather, finish - here))
                 continue
 
         # A warm restart skips much of the climb. Start with the average
@@ -337,13 +369,16 @@ def history_seconds(db, start, levels):
             here = arrival(history, temp)
             finish = arrival(history, goal)
             if None not in (anchor, here, finish) and anchor < here < finish:
-                rough.append((finish - here) * (reached - levels[1][0]) / (here - anchor))
+                seconds = (finish - here) * (reached - levels[1][0]) / (here - anchor)
+                rough.append((similar_weather, seconds))
                 continue
-        rough.append(rough_seconds(levels, goal, (th - t0) / (ch - c0)))
-    if matches:
-        return median(matches), "history"
-    if rough:
-        return median(rough), "rough"
+        rough.append((similar_weather, rough_seconds(levels, goal, (th - t0) / (ch - c0))))
+    if matches or rough:
+        choices = matches or rough
+        seasonal = [seconds for similar, seconds in choices if similar]
+        return median(
+            seasonal or [seconds for _, seconds in choices]
+        ), "history" if matches else "rough"
     # With no usable history, assume 1.5°C/min until there is a reliable fit.
     return rough_seconds(levels, hot_reading(levels), 40), "rough"
 

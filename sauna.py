@@ -13,6 +13,7 @@ import warnings
 import cloud
 import monitor
 import notifications
+import weather
 
 ROOT = cloud.ROOT
 DB = ROOT / "sauna.sqlite3"
@@ -356,6 +357,29 @@ def power_setting(db, value=None):
         return f"{kw:g} kW at {monitor.DUTY:.0%} duty, ~{kw * monitor.DUTY:g} kWh per hour."
 
 
+def weather_setting(db, args):
+    now = int(time.time())
+    if args:
+        if args == ["off"]:
+            location = None
+        else:
+            try:
+                location = weather.grid(*args)
+            except (TypeError, ValueError):
+                raise cloud.Problem(
+                    "Use sauna weather LATITUDE LONGITUDE or sauna weather off."
+                ) from None
+        with db:
+            monitor.put(db, "weather_grid", location)
+            monitor.put(db, "weather_attempt", 0)
+        weather.refresh(db, now)
+    if not monitor.get(db, "weather_grid"):
+        return "Outdoor estimates off."
+    temp = monitor.outdoor_c(db, now)
+    estimate = f"{temp:g}°C" if temp is not None else "unavailable, using cabin readings"
+    return f"Outdoor estimate {estimate}. Weather data by Open-Meteo (https://open-meteo.com/)."
+
+
 def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -378,6 +402,10 @@ def main():
     history.add_argument("--runs", action="store_true", help="Show individual controller runs.")
     power = sub.add_parser("power", help="Show or set estimated heater power for future sessions.")
     power.add_argument("kw", nargs="?", metavar="KW|default")
+    outdoor = sub.add_parser(
+        "weather", help="Show outdoor estimate, set a city location, or turn it off."
+    )
+    outdoor.add_argument("location", nargs="*", metavar="LATITUDE LONGITUDE|off")
     alert = sub.add_parser(
         "alerts", help="Choose the channel or send one test with saved settings."
     )
@@ -411,6 +439,9 @@ def main():
         cloud.sign_in(password, email)
     db = monitor.connect(DB)
     try:
+        if args.action == "weather":
+            print(weather_setting(db, args.location))
+            return 0
         if args.action == "power":
             print(power_setting(db, args.kw))
             return 0
@@ -454,6 +485,8 @@ def main():
                 with cloud.locked("tick"):
                     if result.get("valid"):
                         publish(db, monitor.get(db, "state", {}))
+            if args.action == "service":
+                weather.refresh(db, int(time.time()))
             if args.action in ("tick", "service"):
                 return 0
             result = {k: v for k, v in result.items() if k not in ("trend", "history")}

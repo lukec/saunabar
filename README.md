@@ -53,11 +53,19 @@ If you restart after an OFF alert, the next ON alert says **Resumed**. The next 
 
 SaunaBar predicts the **first controller reading at or above 80°C**, the same event that triggers READY. Some runs report 76 then 80°C, others 78 then 82°C. The estimate accounts for those steps. Repeated readings at the same temperature don't move the forecast later every minute.
 
-The first estimate uses up to five completed warm-ups with the closest starting cabin temperatures. For starts within 8°C, SaunaBar compares how long past visits took after the same temperature rise. If the controller changes the timer mid-visit, the forecast keeps the earlier readings and checks the new deadline. The starting cabin temperature can approximate outdoor conditions after a long cooldown. There is no outdoor thermometer or weather feed.
+The first estimate uses up to five completed warm-ups. For cabin starts within 8°C, SaunaBar compares how long past visits took after the same temperature rise. If the controller changes the timer mid-visit, the forecast keeps the earlier readings and checks the new deadline.
 
 Without a comparable start, the first text gives a **rough guess** based on the average time per degree in past runs. With no usable history, it assumes 1.5°C per minute. As a warm restart progresses, SaunaBar compares the time spent covering the same temperature range in earlier runs and adjusts for today's pace.
 
 Once there are enough readings, SaunaBar fits a curve that allows each degree to take longer as the cabin heats up. It blends that curve with comparable runs, giving the live readings more weight over time. If several curves fit but disagree by more than ten minutes, the earlier method still supplies a best guess. A stall, drop or controller fault can suspend the estimate. Forecasts never change the timer or heater.
+
+### Optional outdoor temperature
+
+Use `sauna weather LATITUDE LONGITUDE` with nearby city coordinates to enable outdoor estimates. This is off by default. **Visits** shows the starting cabin temperature alongside the area's estimated outdoor temperature. A sauna can still be warm from an earlier visit on a cold day.
+
+SaunaBar prefers visits within 6°C of today's outdoor temperature among similar cabin starts. If there are no such visits or the weather is unavailable, it uses the cabin history alone. The 6°C window is a heuristic. The app learns seasonal differences from recorded visits.
+
+The monitor requests hourly air temperatures from [Open-Meteo](https://open-meteo.com/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The [free API is for noncommercial use](https://open-meteo.com/en/terms). It receives the coordinates rounded to two decimal places and standard weather query parameters. Sauna readings and session times stay out of those requests. The first request includes the previous 14 days. SQLite keeps the hourly estimates locally. SaunaBar uses the hour of the visit start or the preceding hour and refreshes after alert delivery. Turning weather off stops lookups and matching while retaining the local cache.
 
 ## Terminal
 
@@ -68,6 +76,9 @@ sauna status           # Query the controller
 sauna snapshot         # Last local result, no network request
 sauna history          # Recent visits, including any active visit through its last report
 sauna history --runs   # Original controller sessions as JSON
+sauna weather          # Show the cached outdoor estimate
+sauna weather LAT LON  # Enable using city latitude and longitude in decimal degrees
+sauna weather off      # Disable weather lookups and matching
 sauna power            # Show the heater rating used for estimates
 sauna power 7.5        # Assume a 7.5 kW heater for future sessions
 sauna power default    # Return to the 9 kW default

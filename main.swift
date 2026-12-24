@@ -20,6 +20,7 @@ struct Reading: Decodable {
 }
 struct History: Decodable {
   let start, ended, peak_c, cost_cad: Double
+  let initial_c, outdoor_c: Double?
   let runtime_seconds, run_count: Int?
 }
 struct StateFile: Decodable {
@@ -481,6 +482,10 @@ struct Panel: View {
             let runs = row.run_count ?? 1
             Text("\(seconds/60)m \(seconds%60)s on  ·  Peak " + degrees(row.peak_c))
               .foregroundStyle(.secondary)
+            if let cabin = row.initial_c, let outside = row.outdoor_c {
+              Text("Start  \(degrees(cabin)) inside  ·  \(degrees(outside)) outside")
+                .font(.caption).foregroundStyle(.secondary)
+            }
             if runs > 1 {
               let pause = Int(row.ended - row.start) - seconds
               Text("\(runs) runs  ·  \(pause/60)m \(pause%60)s off")
@@ -494,6 +499,12 @@ struct Panel: View {
               : String(format: "CA$%.2f", row.cost_cad)
           ).foregroundStyle(amber)
         }
+      }
+      if f.history?.contains(where: { $0.outdoor_c != nil }) == true {
+        Link(
+          "Outdoor estimates by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!
+        )
+        .font(.caption).foregroundStyle(mint)
       }
     }
   }
