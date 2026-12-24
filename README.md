@@ -1,6 +1,6 @@
 # SaunaBar
 
-Check a Nootka sauna from the macOS menu bar, start a timed session and get a text when it’s warming up. The Mac talks directly to Nootka, keeps a local SQLite history and estimates when the temperature will pass 80°C. The official app can stay closed.
+Check a Nootka sauna from the macOS menu bar, start a timed session and get a text when it’s warming up. The Mac talks directly to Nootka, keeps a local SQLite history and estimates when the temperature will reach 80°C. The official app can stay closed.
 
 ![SaunaBar showing an example heating curve and a choice of Off, iMessage and Twilio SMS](docs/saunabar.png)
 
@@ -39,7 +39,7 @@ Only the chosen channel sends. Switching discards pending alerts from the previo
 
 The first alert waits for a controller report showing **more than two minutes** of activity. Short sessions without a qualifying active report stay silent.
 
-- While the sauna warms toward a target above 80°C, another estimate goes out every ten minutes from that first alert.
+- While the sauna warms toward a target above 80°C, another estimate goes out about **every five minutes** after the first alert. Each update waits for a fresh controller report. Missed updates don't pile up.
 - The first active reading **at or above 80°C** triggers one **SAUNA READY** message per visit with the temperature, time and elapsed warm-up, including any pauses. That ends estimates for the visit. The actual crossing can occur between reports. A visit first seen at or above 80°C gets the ordinary start alert without an invented warm-up time.
 - SaunaBar queues **SAUNA OFF** as soon as the controller reports a stop. If a run targeting at least 80°C ends before the visit reaches that temperature, the message flags the interruption and shows the highest reading.
 
@@ -51,11 +51,13 @@ If you restart after an OFF alert, the next ON alert says **Resumed**. The next 
 
 ### When will it be hot?
 
-SaunaBar predicts the **first controller reading above 80°C**. For a sensor reporting 70, 74, 78 and 82°C, that means 82°C. Each new high counts once. Repeated readings at the same temperature don't move the forecast later every minute.
+SaunaBar predicts the **first controller reading at or above 80°C**, the same event that triggers READY. Some runs report 76 then 80°C, others 78 then 82°C. The estimate accounts for those steps. Repeated readings at the same temperature don't move the forecast later every minute.
 
-Early estimates use up to five completed warm-ups that reached the threshold and started within 8°C of today's initial cabin temperature. This helps distinguish a cold cabin from a warm restart. SaunaBar has no outdoor thermometer or weather feed.
+The first estimate uses up to five completed warm-ups with the closest starting cabin temperatures. For starts within 8°C, SaunaBar compares how long past runs took after the same temperature rise. The starting cabin temperature can approximate outdoor conditions after a long cooldown. There is no outdoor thermometer or weather feed.
 
-As the cabin heats up, the app compares a constant heating rate with curves that allow each degree to take longer. It gives the current session more weight as it progresses. If several curves fit but disagree by more than ten minutes, it falls back to history. With no good match the first alert may say **Learning the heating curve**. A stall or a temperature drop can suspend the estimate. Forecasts never change the timer or heater.
+Without a comparable start, the first text gives a **rough guess** based on the average time per degree in past runs. With no usable history, it assumes 1.5°C per minute. As a warm restart progresses, SaunaBar compares the time spent covering the same temperature range in earlier runs and adjusts for today's pace.
+
+Once there are enough readings, SaunaBar fits a curve that allows each degree to take longer as the cabin heats up. It blends that curve with comparable runs, giving the live readings more weight over time. If several curves fit but disagree by more than ten minutes, the earlier method still supplies a best guess. A stall, drop or controller fault can suspend the estimate. Forecasts never change the timer or heater.
 
 ## Terminal
 

@@ -407,7 +407,7 @@ struct Panel: View {
         }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
       }.buttonStyle(.plain)
       Text(
-        "After two minutes, every ten while warming, once at 80°C with warm-up time, and at shutoff."
+        "After two minutes, every five minutes while warming, once at 80°C with warm-up time, and at shutoff."
       ).font(
         .callout
       ).foregroundStyle(.secondary)

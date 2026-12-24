@@ -10,6 +10,7 @@ RATE = 0.1408
 HEATER_KW = 9.0
 DUTY = 0.8
 HOT = 80
+ETA_INTERVAL = 5 * 60
 VISIT_GAP = 5 * 60
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -189,15 +190,22 @@ def visit_history(db, limit, *, completed_only=False):
     return visits
 
 
-def hot_reading(levels):
-    """First report above HOT on a regular sensor grid, e.g. 78 -> 82."""
+def sensor_step(levels):
     increments = [b[1] - a[1] for a, b in zip(levels, levels[1:])]
     if len(increments) >= 2:
         step = min(increments)
         if 0.1 <= step <= 4 and all(math.isclose(d / step, round(d / step)) for d in increments):
-            temp = levels[-1][1]
-            return temp + step * (1 + math.floor((HOT - temp) / step + 1e-8))
-    return HOT + 1
+            return step
+    return None
+
+
+def hot_reading(levels, step=None):
+    """First report that triggers READY, e.g. 76 -> 80 or 78 -> 82."""
+    step = sensor_step(levels) or step
+    if not step:
+        return HOT
+    temp = levels[-1][1]
+    return temp + step * math.ceil((HOT - temp) / step - 1e-8)
 
 
 def curve_seconds(levels, start):
@@ -242,27 +250,96 @@ def curve_seconds(levels, start):
     return best if max(plausible) - min(plausible) <= 600 else None
 
 
-def history_seconds(db, start, initial, temp):
-    """Match the same stage of earlier warm-ups with a similar cabin start."""
-    matches = [
-        r[0]
-        for r in db.execute(
-            """WITH matches AS (
-                 SELECT s.start, s.initial_c, s.hot_at - p.reported AS remaining,
-                        row_number() OVER (
-                            PARTITION BY s.start ORDER BY abs(p.temp_c-:temp), p.reported
-                        ) AS rank
-                 FROM sessions s JOIN samples p ON s.start=p.start
-                 WHERE s.start < :start AND s.ended <= :start AND s.hot_at <= s.ended
-                 AND abs(s.initial_c-:initial) <= 8 AND p.session='active'
-                 AND p.reported < s.hot_at AND abs(p.temp_c-:temp) <= 2 AND p.target > :hot
-               )
-               SELECT remaining FROM matches WHERE rank=1
-               ORDER BY abs(initial_c-:initial), start DESC LIMIT 5""",
-            {"start": start, "initial": initial, "temp": temp, "hot": HOT},
+def rising_levels(points):
+    """Keep first arrivals through READY, excluding later thermostat cycles."""
+    levels = []
+    for t, c in points:
+        if not levels or c > levels[-1][1]:
+            levels.append((t, c))
+            if c >= HOT:
+                break
+    return levels
+
+
+def arrival(levels, temp):
+    """Interpolate between reports, allowing one small step beyond the last."""
+    if temp < levels[0][1] or temp > levels[-1][1] + 4:
+        return None
+    for (t0, c0), (t1, c1) in zip(levels, levels[1:]):
+        if temp <= c1 or c1 == levels[-1][1]:
+            return t0 + (temp - c0) * (t1 - t0) / (c1 - c0)
+    return None
+
+
+def prior_warmups(db, start, initial):
+    runs = db.execute(
+        """SELECT start,ended FROM sessions WHERE start < ? AND ended <= ?
+           AND initial_c < ? AND peak_c >= ?
+           ORDER BY abs(initial_c-?), start DESC LIMIT 5""",
+        (start, start, HOT, HOT, initial),
+    )
+    for prior, ended in runs:
+        points = db.execute(
+            """SELECT reported,temp_c FROM samples WHERE start=? AND session='active'
+               AND reported>=? AND reported<=? AND target>? ORDER BY reported""",
+            (prior, prior, ended, HOT),
         )
-    ]
-    return median(matches) if matches else None
+        history = rising_levels(points)
+        if len(history) >= 2 and history[-1][1] >= HOT:
+            yield history
+
+
+def rough_seconds(levels, goal, seconds_per_degree):
+    """Hold the early guess through fast jumps, but allow for slow starts."""
+    first, initial = levels[0]
+    reached, temp = levels[-1]
+    # Even a nearly hot cabin may take a few minutes to report its first rise.
+    if temp == initial:
+        return max(240, (goal - initial) * seconds_per_degree)
+    return max(
+        (goal - initial) * seconds_per_degree - (reached - first),
+        (goal - temp) * seconds_per_degree,
+    )
+
+
+def history_seconds(db, start, levels):
+    """Prefer comparable starts. Otherwise borrow a rough pace from other runs."""
+    initial = levels[0][1]
+    reached, temp = levels[-1]
+    matches, rough = [], []
+    for history in prior_warmups(db, start, initial):
+        t0, c0 = history[0]
+        th, ch = history[-1]
+        goal = hot_reading(levels, sensor_step(history))
+        # With similar starts, compare equal rises. The sensor can report
+        # 2, 6, ... 82 one day and 4, 8, ... 80 the next.
+        offset = c0 - initial
+        if abs(offset) <= 8:
+            here = arrival(history, temp + offset)
+            finish = arrival(history, goal + offset)
+            if here is not None and finish is not None and finish > here:
+                matches.append(finish - here)
+                continue
+
+        # A warm restart skips much of the climb. Start with the average
+        # seconds per degree, then time the same stretch of the older curve
+        # at today's pace, skipping the initial sensor delay.
+        if ch - c0 < 16:
+            continue
+        if len(levels) >= 5 and temp - levels[1][1] >= 16:
+            anchor = arrival(history, levels[1][1])
+            here = arrival(history, temp)
+            finish = arrival(history, goal)
+            if None not in (anchor, here, finish) and anchor < here < finish:
+                rough.append((finish - here) * (reached - levels[1][0]) / (here - anchor))
+                continue
+        rough.append(rough_seconds(levels, goal, (th - t0) / (ch - c0)))
+    if matches:
+        return median(matches), "history"
+    if rough:
+        return median(rough), "rough"
+    # With no usable history, assume 1.5°C/min until there is a reliable fit.
+    return rough_seconds(levels, hot_reading(levels), 40), "rough"
 
 
 def estimate(db, state):
@@ -270,8 +347,10 @@ def estimate(db, state):
     if state["phase"] != "active" or not state["valid"]:
         return None
     temp, stamp, start = state["temp"], state["reported"], state["start"]
-    if temp > HOT:
-        return {"at": stamp, "text": "Above 80°C now", "basis": "measured"}
+    if state["fault"]:
+        return {"at": None, "text": "Controller fault. ETA unavailable", "basis": "fault"}
+    if temp >= HOT:
+        return {"at": stamp, "text": "80°C reached", "basis": "measured"}
     if state["target"] <= HOT:
         return {"at": None, "text": "Target is at or below 80°C", "basis": "target"}
     points = list(
@@ -283,10 +362,7 @@ def estimate(db, state):
         )
     )
     points.append((stamp, temp))
-    levels = []
-    for t, c in points:
-        if not levels or c > levels[-1][1]:
-            levels.append((t, c))
+    levels = rising_levels(points)
     reached, peak = levels[-1]
     # A coarse controller may hold the same value for several minutes near
     # the top. Allow longer steps as the observed rate slows, up to 15 min.
@@ -295,19 +371,15 @@ def estimate(db, state):
     if temp < peak or stamp - reached >= patience:
         return {"at": None, "text": "Temperature stalled or fell. ETA uncertain", "basis": "flat"}
 
-    past = history_seconds(db, start, levels[0][1], temp)
+    remaining, basis = history_seconds(db, start, levels)
     live = curve_seconds(levels, start)
-    if live is not None and past is not None:
+    if live is not None and basis == "history":
         # Lean on matched history early, then give today's pace more weight.
         weight = min(0.8, (reached - start) / 2400)
-        remaining = past * (1 - weight) + live * weight
+        remaining = remaining * (1 - weight) + live * weight
         basis = "history + curve"
-    elif past is not None:
-        remaining, basis = past, "history"
     elif live is not None:
         remaining, basis = live, "curve"
-    else:
-        return {"at": None, "text": "Learning the heating curve", "basis": "waiting"}
     eta = reached + round(remaining)
     if eta <= max(stamp, state["checked"]):
         return {
@@ -315,12 +387,15 @@ def estimate(db, state):
             "text": "Waiting for a temperature rise. ETA uncertain",
             "basis": "flat",
         }
+    text = "80°C around " + clock(eta + 30)
+    if basis == "rough":
+        text += " (rough guess)"
     if eta >= start + state["duration"]:
-        text = "Above 80°C unlikely before the timer ends"
         if eta - stamp <= 7200:
-            text = "Above 80°C around " + clock(eta + 30) + " if heating continues past the timer"
-        return {"at": eta, "text": text, "basis": basis}
-    return {"at": eta, "text": "Above 80°C around " + clock(eta + 30), "basis": basis}
+            text += " if heating continues past the timer"
+        else:
+            text = "80°C unlikely before the timer ends"
+    return {"at": eta, "text": text, "basis": basis}
 
 
 def queue(db, start, kind, when, text):
@@ -516,7 +591,7 @@ def observe(db, raw, now, source, settings):
                 queue(db, start, "start", now, message)
                 db.execute(
                     "UPDATE sessions SET notified=1,next_update=? WHERE start=?",
-                    (now + 600 if temp < HOT and not already_hot else None, start),
+                    (now + ETA_INTERVAL if temp < HOT and not already_hot else None, start),
                 )
             elif (
                 not already_hot
@@ -526,6 +601,8 @@ def observe(db, raw, now, source, settings):
                 and s["target"] > HOT
             ):
                 queue(db, start, "eta", now, f"SAUNA HEATING · {temp:g}°C. " + eta["text"] + ".")
-                db.execute("UPDATE sessions SET next_update=? WHERE start=?", (now + 600, start))
+                db.execute(
+                    "UPDATE sessions SET next_update=? WHERE start=?", (now + ETA_INTERVAL, start)
+                )
     put(db, "state", s)
     return s
