@@ -272,17 +272,23 @@ def arrival(levels, temp):
 
 
 def prior_warmups(db, start, initial):
-    runs = db.execute(
-        """SELECT start,ended FROM sessions WHERE start < ? AND ended <= ?
-           AND initial_c < ? AND peak_c >= ?
-           ORDER BY abs(initial_c-?), start DESC LIMIT 5""",
-        (start, start, HOT, HOT, initial),
-    )
-    for prior, ended in runs:
+    """A timer change can split a single climb across several run IDs."""
+    candidates = []
+    for runs in visit_groups(db, start - 1):
+        first, last = runs[-1], runs[0]
+        if last["ended"] is None or last["ended"] > start:
+            continue
+        if first["initial_c"] is None or first["initial_c"] >= HOT:
+            continue
+        if any(r["peak_c"] is not None and r["peak_c"] >= HOT for r in runs):
+            candidates.append((abs(first["initial_c"] - initial), first["start"], last["ended"]))
+    # visit_groups is newest first. Keep that order for equally close starts.
+    for _, prior, ended in sorted(candidates, key=lambda c: c[0])[:5]:
         points = db.execute(
-            """SELECT reported,temp_c FROM samples WHERE start=? AND session='active'
-               AND reported>=? AND reported<=? AND target>? ORDER BY reported""",
-            (prior, prior, ended, HOT),
+            """SELECT reported,temp_c FROM samples WHERE start BETWEEN ? AND ?
+               AND session='active' AND reported BETWEEN ? AND ? AND target>?
+               ORDER BY reported""",
+            (prior, ended, prior, ended, HOT),
         )
         history = rising_levels(points)
         if len(history) >= 2 and history[-1][1] >= HOT:
@@ -342,7 +348,7 @@ def history_seconds(db, start, levels):
     return rough_seconds(levels, hot_reading(levels), 40), "rough"
 
 
-def estimate(db, state):
+def estimate(db, state, visit_start=None):
     """Use only controller reports available by this point in the warm-up."""
     if state["phase"] != "active" or not state["valid"]:
         return None
@@ -353,12 +359,14 @@ def estimate(db, state):
         return {"at": stamp, "text": "80°C reached", "basis": "measured"}
     if state["target"] <= HOT:
         return {"at": None, "text": "Target is at or below 80°C", "basis": "target"}
+    origin = visit_start if visit_start is not None else start
     points = list(
         db.execute(
             """SELECT reported,avg(temp_c) FROM samples
-               WHERE start=? AND session='active' AND reported>=? AND reported<? AND observed<=?
+               WHERE start BETWEEN ? AND ? AND session='active'
+               AND reported>=? AND reported<? AND observed<=?
                GROUP BY reported ORDER BY reported""",
-            (start, start, stamp, state["checked"]),
+            (origin, start, origin, stamp, state["checked"]),
         )
     )
     points.append((stamp, temp))
@@ -371,11 +379,11 @@ def estimate(db, state):
     if temp < peak or stamp - reached >= patience:
         return {"at": None, "text": "Temperature stalled or fell. ETA uncertain", "basis": "flat"}
 
-    remaining, basis = history_seconds(db, start, levels)
-    live = curve_seconds(levels, start)
+    remaining, basis = history_seconds(db, origin, levels)
+    live = curve_seconds(levels, origin)
     if live is not None and basis == "history":
         # Lean on matched history early, then give today's pace more weight.
-        weight = min(0.8, (reached - start) / 2400)
+        weight = min(0.8, (reached - origin) / 2400)
         remaining = remaining * (1 - weight) + live * weight
         basis = "history + curve"
     elif live is not None:
@@ -544,6 +552,20 @@ def observe(db, raw, now, source, settings):
                     previous["source"],
                 ),
             )
+        # The controller can replace a timer twice around the first hot
+        # reading. Carry an unsent READY forward while the visit is still hot.
+        if (
+            active
+            and enabled
+            and not s["fault"]
+            and temp >= HOT
+            and row["last_on"] <= start <= row["planned_end"] + VISIT_GAP
+        ):
+            db.execute(
+                """UPDATE outbox SET session_start=? WHERE session_start=?
+                   AND kind='ready' AND status='pending' AND attempts=0""",
+                (start, row["start"]),
+            )
         close_session(db, row, end, now, "replaced" if active else phase, enabled)
         row = None
     if active:
@@ -575,12 +597,15 @@ def observe(db, raw, now, source, settings):
         row = db.execute(
             "SELECT * FROM sessions WHERE start=? AND ended IS NULL", (start,)
         ).fetchone()
-        eta = estimate(db, s)
+        runs = next(visit_groups(db, start))
+        eta = estimate(db, s, runs[-1]["start"])
         s["eta"] = eta
-        if enabled and row and stamp - start > 120 and now < planned:
-            runs = next(visit_groups(db, start))
+        # READY can coincide with a timer replacement. An uninterrupted
+        # visit that already announced ON passed the two-minute gate.
+        continued_hot = row and row["notified"] and temp >= HOT and not s["fault"]
+        if enabled and row and (continued_hot or stamp - start > 120) and now < planned:
             already_hot = any(r["peak_c"] >= HOT for r in runs[1:])
-            if temp >= HOT and row["initial_c"] < HOT and not already_hot and not s["fault"]:
+            if temp >= HOT and runs[-1]["initial_c"] < HOT and not already_hot and not s["fault"]:
                 queue_ready(db, row, now, runs[-1]["start"])
             elif not row["notified"]:
                 resumed = any(r["notified"] for r in runs[1:])
@@ -595,6 +620,7 @@ def observe(db, raw, now, source, settings):
                 )
             elif (
                 not already_hot
+                and temp < HOT
                 and row["hot_at"] is None
                 and row["next_update"] is not None
                 and now >= row["next_update"]

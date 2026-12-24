@@ -277,6 +277,7 @@ class MonitorTest(unittest.TestCase):
             ).fetchone()[0],
         )
         # A warm restart borrows the average pace until it has its own trend.
+        self.add(5300, phase="idle")
         warm = self.add(6000, temp=42, start=T + 6000)["eta"]
         self.assertEqual(warm["basis"], "rough")
         self.assertEqual(warm["at"], T + 6000 + 1650)

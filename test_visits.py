@@ -107,6 +107,48 @@ class VisitTests(unittest.TestCase):
         self.idle(900)
         self.assertNotIn("below 80", self.messages("stop")[0])
 
+    def test_timer_changes_at_ready_preserve_one_alert_and_one_training_curve(self):
+        self.on(0, 0, 34)
+        self.on(0, 180, 38)
+        self.on(0, 1500, 78)
+        self.delivered()
+        # The first hot report also changed the start time. A second
+        # timer correction arrived before the delivery job ran.
+        self.on(1800, 0, 82)
+        (ready,) = self.messages("ready")
+        self.assertIn("30m 00s from visit start", ready)
+        self.on(1801, 20, 82)
+        self.assertEqual(self.messages("ready"), [ready])
+        self.assertEqual(len(self.messages("start")), 1)
+        self.assertEqual(self.messages("stop"), [])
+        self.delivered()
+        self.on(1801, 300, 82)
+        self.assertEqual(self.messages("ready"), [ready])
+        self.idle(2400)
+        self.assertEqual(monitor.visit_history(self.db, 1)[0]["run_count"], 3)
+        self.on(4000, 0, 34)
+        eta = monitor.get(self.db, "state")["eta"]
+        self.assertEqual(eta["basis"], "history")
+        self.assertEqual(eta["at"], T + 4000 + 1800)
+
+    def test_timer_change_keeps_live_trend_and_uses_new_deadline(self):
+        for t in range(0, 901, 60):
+            self.on(0, t, 21 + t / 30, duration=1200)
+        before = monitor.get(self.db, "state")["eta"]
+        self.assertIn("past the timer", before["text"])
+        self.on(960, 0, 53)
+        after = monitor.get(self.db, "state")["eta"]
+        self.assertEqual(after["basis"], "curve")
+        self.assertEqual(before["at"], after["at"])
+        self.assertNotIn("past the timer", after["text"])
+
+    def test_short_unannounced_visit_stays_silent_across_timer_change(self):
+        self.on(0, 0, 78)
+        self.on(60, 0, 82)
+        self.on(60, 60, 82)
+        self.idle(120)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
     def test_exact_gap_is_inclusive_chains_and_resets_after_limit(self):
         for start in [0, 900, 1800, 2701]:
             self.on(start, 180, 34)

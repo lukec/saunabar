@@ -53,7 +53,7 @@ If you restart after an OFF alert, the next ON alert says **Resumed**. The next 
 
 SaunaBar predicts the **first controller reading at or above 80°C**, the same event that triggers READY. Some runs report 76 then 80°C, others 78 then 82°C. The estimate accounts for those steps. Repeated readings at the same temperature don't move the forecast later every minute.
 
-The first estimate uses up to five completed warm-ups with the closest starting cabin temperatures. For starts within 8°C, SaunaBar compares how long past runs took after the same temperature rise. The starting cabin temperature can approximate outdoor conditions after a long cooldown. There is no outdoor thermometer or weather feed.
+The first estimate uses up to five completed warm-ups with the closest starting cabin temperatures. For starts within 8°C, SaunaBar compares how long past visits took after the same temperature rise. If the controller changes the timer mid-visit, the forecast keeps the earlier readings and checks the new deadline. The starting cabin temperature can approximate outdoor conditions after a long cooldown. There is no outdoor thermometer or weather feed.
 
 Without a comparable start, the first text gives a **rough guess** based on the average time per degree in past runs. With no usable history, it assumes 1.5°C per minute. As a warm restart progresses, SaunaBar compares the time spent covering the same temperature range in earlier runs and adjusts for today's pace.
 
